@@ -1380,10 +1380,14 @@ def _akun_sudah_di_saldo_awal_global(db: Session, coa_id: UUID):
 def _resolve_akun_saldo_awal(db: Session, coa_id: UUID):
     """Validasi akun perkiraan untuk saldo awal per-akun → (akun, kategori).
 
-    Syarat: akun ada, AKTIF, tingkat DETAIL, dan kategorinya termasuk 9
-    kategori yang didukung saldo awal. Piutang/hutang ditolak dengan
-    arahan ke modul mitra; persediaan/aset tetap ditolak dengan hint
-    modul terkait (teks hint dari coa_category.CATEGORY_INFO).
+    Syarat: akun ada, AKTIF, tingkat DETAIL, dan kategorinya bukan kategori
+    yang dikelola sistem (saldo laba, clearing, penampung selisih, HPP
+    legacy) — Update #075: semua kategori bisnis kini didukung, sama
+    seperti Kas & Bank.
+    Tambahan #075: CONTROL ACCOUNT (akar subledger AR/AP/Persediaan) dan
+    sub-akun subledger per-mitra tetap ditolak — saldo awalnya dikelola
+    modul subledger terkait (Pelanggan/Supplier/Persediaan) supaya saldo
+    control ≠ jumlah subledger tidak pernah terjadi.
     """
     from app.models.akun_perkiraan import AkunPerkiraan, TingkatAkun
     from app.services.coa_category import classify_account, get_category_info, is_saldo_awal_eligible
@@ -1400,6 +1404,30 @@ def _resolve_akun_saldo_awal(db: Session, coa_id: UUID):
         raise HTTPException(
             status_code=400,
             detail="Saldo awal hanya bisa di-set untuk akun tingkat DETAIL",
+        )
+    # === Update #075 — control account ditolak: saldonya harus terbentuk
+    # dari subledger per-mitra/per-barang, bukan input langsung. ===
+    if akun.is_control_account:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Akun {akun.kode} '{akun.nama}' adalah CONTROL ACCOUNT "
+                f"({akun.subledger_type or akun.system_account_type or 'subledger'}) — "
+                "saldo awalnya dikelola subledger terkait: piutang per pelanggan "
+                "(halaman Pelanggan), hutang per supplier (halaman Supplier), atau "
+                "stok awal per barang (modul Persediaan)."
+            ),
+        )
+    # === Update #075 — sub-akun subledger mitra ditolak di pintu COA: saldo
+    # awalnya sudah diatur lewat dialog Pelanggan/Supplier (SALDO_AWAL_AR/AP)
+    # — set ulang dari pintu COA akan tercatat dobel. ===
+    if akun.is_subledger:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Akun {akun.kode} '{akun.nama}' adalah sub-akun subledger mitra — "
+                "saldo awalnya diatur melalui halaman Pelanggan/Supplier terkait."
+            ),
         )
     kategori = classify_account(akun)
     if not is_saldo_awal_eligible(kategori):
@@ -1425,9 +1453,11 @@ def set_saldo_awal_coa(
 ):
     """Set saldo awal akun perkiraan langsung dari daftar Akun Perkiraan.
 
-    Update #030 — untuk akun tingkat DETAIL pada 9 kategori yang didukung
-    (piutang/hutang tetap lewat Pelanggan/Supplier). Sisi jurnal mengikuti
-    saldo normal akun; kategori jurnal = Saldo Awal (bukan transaksi).
+    Update #030 — untuk akun tingkat DETAIL; Update #075 — kini SEMUA
+    kategori bisnis didukung (piutang/hutang per-mitra tetap lewat
+    Pelanggan/Supplier; control account & sub-akun subledger ditolak
+    guard _resolve_akun_saldo_awal). Sisi jurnal mengikuti saldo normal
+    akun; kategori jurnal = Saldo Awal (bukan transaksi).
     Satu saldo awal aktif per akun; batalkan dulu untuk mengganti nilai.
     """
     from app.models.akun_perkiraan import SaldoNormal

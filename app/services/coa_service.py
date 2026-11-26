@@ -575,9 +575,14 @@ def save_saldo_awal(db: Session, items: list, tanggal_str: str, user_id: UUID,
     Perubahan (catatan update):
     - Setiap item cukup SATU nilai (`nilai`); sisi debit/kredit otomatis
       mengikuti saldo normal akun (Kas dan Bank/Aset Lancar Lainnya/HPP/
-      Beban/Beban Lainnya = DEBIT; Kewajiban Lainnya/Modal/Pendapatan/
+      Beban/Beban Lainnya = DEBIT; Kewajiban/Modal/Pendapatan/
       Pendapatan Lainnya = KREDIT).
-    - Hanya akun pada 9 kategori yang didukung (lihat coa_category.py).
+    - === Update #075 — SEMUA kategori bisnis didukung (lihat coa_category.py):
+      piutang, persediaan, aset tetap, hutang, kewajiban jangka panjang,
+      dll. kini boleh masuk set global, sama seperti Kas & Bank. Kontrol
+      tetap: akun DETAIL + AKTIF, bukan control account, bukan sub-akun
+      subledger mitra, bukan kategori yang dikelola sistem (saldo laba,
+      clearing, penampung selisih, HPP legacy). ===
     - Jurnal di-balance otomatis oleh akun penampung "Selisih Saldo Awal"
       di Modal — user tidak lagi memilih akun lawan.
     """
@@ -609,11 +614,22 @@ def save_saldo_awal(db: Session, items: list, tanggal_str: str, user_id: UUID,
             raise ValueError("Akun perkiraan tidak ditemukan")
         if account.system_account_type == OPENING_BALANCE_DIFF_SYSTEM_TYPE:
             continue  # penampung dikelola sistem — abaikan dari input user
-        # === Validasi kelayakan kategori (9 kategori didukung) ===
+        # === Validasi kelayakan kategori ===
         if account.tingkat != TingkatAkun.DETAIL:
             raise ValueError(
                 f"Akun {account.kode} ({account.nama}) bukan akun DETAIL — "
                 "tidak bisa diberi saldo awal."
+            )
+        # === Update #075 — control account (akar subledger AR/AP/Persediaan)
+        # tetap tidak boleh saldo awal langsung: saldonya harus terbentuk dari
+        # subledger per-mitra/per-barang — input langsung akan membuat saldo
+        # control ≠ jumlah subledger. ===
+        if account.is_control_account:
+            raise ValueError(
+                f"Akun {account.kode} ({account.nama}) adalah CONTROL ACCOUNT "
+                f"({account.subledger_type or account.system_account_type or 'subledger'}) — "
+                "saldo awalnya terbentuk dari subledger terkait (Pelanggan/Supplier/"
+                "Persediaan). Tidak bisa dimasukkan ke set saldo awal global."
             )
         category = classify_account(account)
         if not is_saldo_awal_eligible(category):
@@ -626,27 +642,43 @@ def save_saldo_awal(db: Session, items: list, tanggal_str: str, user_id: UUID,
         # daftar Akun Perkiraan). Akun yang saldo awalnya sudah dikelola dialog
         # per-akun (tipe SALDO_AWAL_AKUN) tidak boleh diikutsertakan lagi di set
         # global — saldonya akan tercatat dua kali. Jurnal yang sudah dibatalkan
-        # (punya pembalik POSTED) dianggap tidak aktif → boleh di-set ulang. ===
+        # (punya pembalik POSTED) dianggap tidak aktif → boleh di-set ulang.
+        # === Update #075 — cakupan guard diperluas: SEMUA akun perkiraan kini
+        # bisa masuk set global, jadi tolak juga akun yang sudah punya jurnal
+        # saldo awal per-mitra (SALDO_AWAL_AR dari halaman Pelanggan /
+        # SALDO_AWAL_AP dari halaman Supplier) supaya saldo tidak dobel. ===
         from sqlalchemy.orm import aliased as _aliased
         _rev = _aliased(JurnalUmum)
-        _per_akun = (
-            db.query(JurnalUmum.no_jurnal)
+        _sudah_set = (
+            db.query(JurnalUmum.no_jurnal, JurnalUmum.tipe_transaksi)
             .outerjoin(_rev, _rev.reversal_of_id == JurnalUmum.id)
             .join(JurnalDetail, JurnalDetail.jurnal_umum_id == JurnalUmum.id)
             .filter(
                 JurnalDetail.akun_perkiraan_id == identifier,
                 JurnalUmum.ref_module == RefModule.SALDO_AWAL,
                 JurnalUmum.status == StatusJurnal.POSTED,
-                JurnalUmum.tipe_transaksi == "SALDO_AWAL_AKUN",
+                JurnalUmum.tipe_transaksi.in_(
+                    ("SALDO_AWAL_AKUN", "SALDO_AWAL_AR", "SALDO_AWAL_AP")
+                ),
                 _rev.id.is_(None),
             )
             .first()
         )
-        if _per_akun:
+        if _sudah_set:
+            no_set, tipe_set = _sudah_set[0], _sudah_set[1]
+            if tipe_set == "SALDO_AWAL_AR":
+                asal = "halaman Pelanggan"
+                label = "piutang per pelanggan"
+            elif tipe_set == "SALDO_AWAL_AP":
+                asal = "halaman Supplier"
+                label = "hutang per supplier"
+            else:
+                asal = "ikon Saldo Awal di daftar Akun Perkiraan"
+                label = "per-akun"
             raise ValueError(
-                f"Akun {account.kode} ({account.nama}) sudah punya saldo awal per-akun "
-                f"(jurnal {_per_akun[0]}, ikon Saldo Awal di daftar Akun Perkiraan). "
-                "Batalkan dulu saldo awal per-akun tersebut atau keluarkan akun ini "
+                f"Akun {account.kode} ({account.nama}) sudah punya saldo awal {label} "
+                f"(jurnal {no_set}, {asal}). "
+                "Batalkan dulu saldo awal tersebut atau keluarkan akun ini "
                 "dari set global."
             )
         if account.saldo_normal == SaldoNormal.DEBIT:

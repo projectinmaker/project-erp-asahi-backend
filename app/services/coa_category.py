@@ -3,12 +3,20 @@
 Sesuai catatan update:
 - Input saldo awal cukup SATU nilai + tanggal; sisi debit/kredit otomatis
   mengikuti saldo normal akun.
-- Fitur saldo awal hanya berlaku untuk 9 kategori:
-  Kas dan Bank, Aset Lancar Lainnya, Kewajiban Lainnya, Modal, Pendapatan,
-  HPP, Beban, Pendapatan Lainnya, Beban Lainnya.
-- Kategori lain dialihkan ke modul terkait (Piutang -> Pelanggan, Persediaan
-  -> modul Stok, Aset Tetap -> modul Aset Tetap, Hutang Usaha -> Supplier,
-  saldo laba -> dihitung sistem, dll).
+- === Update #075 — saldo awal untuk SEMUA akun perkiraan (sama seperti
+  yang sudah diterapkan untuk Kas & Bank). === Kategori Piutang Usaha,
+  Piutang Lain-lain, Persediaan, Aset Tetap, Hutang Usaha, dan Kewajiban
+  Jangka Panjang kini DIDUKUNG saldo awal, ditambah 9 kategori lama
+  (Kas dan Bank, Aset Lancar Lainnya, Kewajiban Lainnya, Modal, Pendapatan,
+  Pendapatan Lainnya, HPP, Beban, Beban Lainnya).
+  Pengecualian yang tetap (dikelola sistem, bukan "dialihkan ke modul"):
+  Modal Saldo Laba (dihitung sistem saat tutup tahun), akun Clearing
+  (harus selalu nol), akun penampung selisih saldo awal, dan HPP legacy
+  (terkunci untuk transaksi baru).
+  Catatan: CONTROL ACCOUNT (akar subledger AR/AP/Persediaan) dan sub-akun
+  subledger per-mitra tetap ditolak di layer validasi endpoint/service
+  (bukan lewat kategori) — saldo awalnya dikelola modul subledger
+  terkait (Pelanggan/Supplier/Persediaan).
 - Selisih total debit/kredit jurnal saldo awal dipampangkan otomatis ke akun
   "Selisih Saldo Awal" (system_account_type=OPENING_BALANCE_DIFF) di Modal.
 
@@ -51,6 +59,9 @@ PENAMPUNG_SELISIH = "PENAMPUNG_SELISIH"
 # CATATAN: penentuan sisi jurnal tetap memakai saldo normal AKUN
 # (account.saldo_normal) supaya akun kontra (mis. Dividen D di Modal)
 # tetap diposting ke sisi yang benar.
+# Update #075: `saldo_awal` kini True untuk semua kategori bisnis; False
+# hanya untuk kategori yang dikelola sistem (MODAL_SISTEM, CLEARING,
+# PENAMPUNG_SELISIH, HPP_LEGACY).
 CATEGORY_INFO = {
     KAS_DAN_BANK: {
         "label": "Kas dan Bank",
@@ -60,20 +71,27 @@ CATEGORY_INFO = {
     PIUTANG_USAHA: {
         "label": "Piutang Usaha",
         "saldo_normal": "DEBIT",
-        "saldo_awal": False,
-        "hint": "Saldo awal piutang diatur melalui modul Pelanggan (piutang per pelanggan).",
+        # === Update #075 — didukung saldo awal langsung (semua akun
+        # perkiraan, sama seperti Kas & Bank). Piutang per pelanggan
+        # sebaiknya tetap diinput dari halaman Pelanggan agar subledger
+        # rapi, tapi akun piutang non-control kini bisa di-set langsung.
+        # Akar AR control account tetap ditolak layer validasi. ===
+        "saldo_awal": True,
     },
     PIUTANG_LAIN_LAIN: {
         "label": "Piutang Lain-lain",
         "saldo_normal": "DEBIT",
-        "saldo_awal": False,
-        "hint": "Piutang lain-lain tidak didukung saldo awal langsung.",
+        # === Update #075 — didukung saldo awal langsung. ===
+        "saldo_awal": True,
     },
     PERSEDIAAN: {
         "label": "Persediaan",
         "saldo_normal": "DEBIT",
-        "saldo_awal": False,
-        "hint": "Saldo awal persediaan diatur melalui modul Persediaan (stok awal / penyesuaian per barang).",
+        # === Update #075 — didukung saldo awal langsung. Stok awal per
+        # barang tetap lebih disarankan (kartu stok ikut terbentuk), tapi
+        # akun persediaan non-control kini bisa di-set langsung. Akar
+        # INVENTORY control account tetap ditolak layer validasi. ===
+        "saldo_awal": True,
     },
     ASET_LANCAR_LAINNYA: {
         "label": "Aset Lancar Lainnya",
@@ -83,14 +101,20 @@ CATEGORY_INFO = {
     ASET_TETAP: {
         "label": "Aset Tetap",
         "saldo_normal": "DEBIT",
-        "saldo_awal": False,
-        "hint": "Saldo awal aset tetap diatur melalui modul Aset Tetap (nilai perolehan & akumulasi awal).",
+        # === Update #075 — didukung saldo awal langsung. Aset tetap per
+        # unit tetap lebih disarankan lewat modul Aset Tetap (penyusutan
+        # otomatis + register aset), tapi akun biaya perolehan aset
+        # non-control kini bisa di-set langsung. ===
+        "saldo_awal": True,
     },
     HUTANG_USAHA: {
         "label": "Hutang Usaha",
         "saldo_normal": "KREDIT",
-        "saldo_awal": False,
-        "hint": "Saldo awal hutang diatur melalui modul Supplier (hutang per supplier).",
+        # === Update #075 — didukung saldo awal langsung. Hutang per
+        # supplier sebaiknya tetap diinput dari halaman Supplier agar
+        # subledger rapi, tapi akun hutang non-control kini bisa di-set
+        # langsung. Akar AP control account tetap ditolak layer validasi. ===
+        "saldo_awal": True,
     },
     KEWAJIBAN_LAINNYA: {
         "label": "Kewajiban Lainnya",
@@ -100,8 +124,8 @@ CATEGORY_INFO = {
     KEWAJIBAN_JANGKA_PANJANG: {
         "label": "Kewajiban Jangka Panjang",
         "saldo_normal": "KREDIT",
-        "saldo_awal": False,
-        "hint": "Hutang jangka panjang tidak didukung saldo awal langsung.",
+        # === Update #075 — didukung saldo awal langsung. ===
+        "saldo_awal": True,
     },
     MODAL: {
         "label": "Modal",
@@ -265,6 +289,9 @@ def get_category_info(category):
 
 
 def is_saldo_awal_eligible(category):
-    """True hanya untuk 9 kategori yang didukung fitur saldo awal."""
+    """True untuk semua kategori bisnis (Update #075 — semua akun
+    perkiraan, sama seperti Kas & Bank); False hanya untuk kategori yang
+    dikelola sistem (Modal Saldo Laba, Clearing, penampung selisih,
+    HPP legacy)."""
     info = CATEGORY_INFO.get(category) if category else None
     return bool(info and info.get("saldo_awal"))
