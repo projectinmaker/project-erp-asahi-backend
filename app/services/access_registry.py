@@ -447,6 +447,13 @@ ROLE_TEMPLATES = {
             # === Update ASAHI #019 — menu Preferensi: font/format tanggal dibaca ===
             # app-wide oleh seluruh role (GET /master/preferensi).
             'master.preference.view',
+            # === Fix logo cetakan (kop ROP): identitas perusahaan (logo + nama)
+            # dibaca header cetak lewat GET /master/company-profile. Seluruh
+            # template role lain sudah memiliki master.company_profile.view;
+            # Staf Engineering tadinya tidak → kop cetak ROP gagal memuat
+            # (403 → fail-open default frontend → logo tidak tampil). Parity
+            # dengan pola preference.view (data identitas non-sensitif). ===
+            'master.company_profile.view',
         ]),
     },
     'MANAGEMENT_VIEWER': {

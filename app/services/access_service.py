@@ -99,29 +99,64 @@ def _template_perms(tpl_code: str) -> set:
     return REGISTRY_CODES if tpl['super'] else set(tpl['permissions'])
 
 
-def _user_role_codes(db: Session, user: Pengguna) -> list:
-    """Kode role template user (aktif saja)."""
+def _user_role_rows(db: Session, user: Pengguna) -> list:
+    """Role user yang AKTIF — pasangan (id, code)."""
     rows = (
         db.query(Role)
         .join(UserRole, UserRole.role_id == Role.id)
         .filter(UserRole.user_id == user.id, Role.status == 'AKTIF')
         .all()
     )
-    return [r.code for r in rows]
+    return [(r.id, r.code) for r in rows]
+
+
+def _user_role_codes(db: Session, user: Pengguna) -> list:
+    """Kode role user (aktif saja) — dipakai workflow/approval service."""
+    return [code for _, code in _user_role_rows(db, user)]
+
+
+# === Fix role kustom (UI Role & Akses): enforcement membaca matrix DB ===
+# Sebelumnya permission user hanya di-resolve dari ROLE_TEMPLATES (kode).
+# Role kustom (POST /access/roles — is_system=False, kode bebas) tidak ada
+# di ROLE_TEMPLATES → _template_perms mengembalikan set KOSONG → user dengan
+# role kustom kehilangan SELURUH izin template-nya, padahal UI Role & Akses
+# menampilkan matrix-nya (GET /roles/{id} membaca tabel RolePermission) dan
+# alur assignment (PUT /users/{id}/access) memvalidasi lewat matrix yang
+# sama. Gejala lapangan: kop cetak kehilangan logo untuk user non-admin
+# (GET /master/company-profile 403 → frontend fail-open ke default tanpa
+# logo). Kini: role sistem tetap dari template kode (matrix DB di-sync
+# seeder dan tidak dapat diubah manual); role kustom dibaca dari matrix
+# RolePermission di DB — hanya dapat diubah pemegang system.roles.edit
+# dengan anti-escalation, sehingga sama tepercayanya dengan template.
+def _role_perms(db: Session, role_id, code: str) -> set:
+    """Permission milik satu role: template kode (role sistem) atau matrix
+    RolePermission DB (role kustom). SUPER_ADMIN → seluruh registry."""
+    tpl = ROLE_TEMPLATES.get(code)
+    if tpl:
+        return REGISTRY_CODES if tpl['super'] else set(tpl['permissions'])
+    if role_id is None:
+        return set()
+    rows = (
+        db.query(Permission.code)
+        .join(RolePermission, RolePermission.permission_id == Permission.id)
+        .filter(RolePermission.role_id == role_id)
+        .all()
+    )
+    return {c for (c,) in rows}
 
 
 def effective_permissions(db: Session, user: Pengguna) -> tuple:
     """Return (set code, is_super)."""
-    role_codes = _user_role_codes(db, user)
-    if 'SUPER_ADMIN' in role_codes:
+    roles = _user_role_rows(db, user)
+    if any(code == 'SUPER_ADMIN' for _, code in roles):
         return REGISTRY_CODES, True
 
     perms: set = set()
-    for code in role_codes:
-        perms |= _template_perms(code)
+    for role_id, code in roles:
+        perms |= _role_perms(db, role_id, code)
 
     # Fallback parity: user tanpa link sama sekali → turunkan dari enum lama
-    if not role_codes:
+    if not roles:
         legacy = getattr(user.role, 'value', user.role)
         perms |= _template_perms(LEGACY_TEMPLATE.get(legacy, ''))
 
@@ -147,16 +182,19 @@ def has_permission(db: Session, user: Pengguna, code: str) -> bool:
 
 def user_access_summary(db: Session, user: Pengguna) -> dict:
     """Snapshot akses user untuk GET /access/users/{id}/access & /auth/me/permissions."""
-    role_codes = _user_role_codes(db, user)
     role_rows = (
         db.query(Role)
         .join(UserRole, UserRole.role_id == Role.id)
         .filter(UserRole.user_id == user.id)
         .all()
     )
+    # Permission bawaan role: hanya role berstatus AKTIF (parity resolver).
+    # Role kustom ikut membaca matrix DB (fix role kustom — lihat _role_perms)
+    # sehingga snapshot UI sama dengan yang ditegakkan per request.
     template_perms: set = set()
-    for code in role_codes:
-        template_perms |= _template_perms(code)
+    for r in role_rows:
+        if r.status == 'AKTIF':
+            template_perms |= _role_perms(db, r.id, r.code)
 
     overrides = (
         db.query(Permission.code, UserPermissionOverride)
