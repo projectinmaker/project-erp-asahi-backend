@@ -71,6 +71,43 @@ def _distribute_dp_pelunasan(obj, strict: bool, dp_amt):
         obj.grand_total = dp_amt + ppn_val + fees
 
 
+def _pph23_per_item_po(obj, base, pph23_applied):
+    """=== Update #076 — PPh23 PER ITEM untuk Purchase Order (Opsi 1). ===
+
+    Baris dengan ``pph23_applicable=True`` kena PPh23 dengan tarif barisnya
+    sendiri (``pph23``); baris TANPA flag mengikuti tarif DOKUMEN (bila
+    ``obj.pph23_applicable`` aktif). Tidak ada pemotongan ganda — tarif
+    dokumen hanya mengenai baris yang tidak ber-flag.
+
+    Dasar pajak per baris = nilai neto baris (harga × qty − diskon baris)
+    setelah diskon global proporsional (Σ baris = dasar pajak dokumen).
+    """
+    global_pct = amount(getattr(obj, 'diskon_global', 0))
+    total = ZERO
+    ada_flag = False
+    row_bases = []
+    for row in obj.details:
+        gross = money(amount(row.harga) * row.qty)
+        pct = amount(getattr(row, 'diskon', 0))
+        cut = money(gross * pct / 100)
+        neto = gross - cut
+        row_base = money(neto * (Decimal('100') - global_pct) / Decimal('100'))
+        row_bases.append((row_base, row))
+        if getattr(row, 'pph23_applicable', False):
+            ada_flag = True
+    if not getattr(obj, 'pph23_applicable', False) and not ada_flag:
+        return ZERO  # PPh23 tidak aktif di dokumen maupun baris mana pun
+    for row_base, row in row_bases:
+        if getattr(row, 'pph23_applicable', False):
+            tarif = amount(getattr(row, 'pph23', 2))
+        elif getattr(obj, 'pph23_applicable', False):
+            tarif = pph23_applied
+        else:
+            continue  # baris ini tidak kena PPh23
+        total += money(row_base * tarif / 100)
+    return total
+
+
 def refresh_totals(obj):
     name = obj.__tablename__
     # Dokumen posting (strict: qty & detail wajib) + dokumen order
@@ -140,7 +177,13 @@ def refresh_totals(obj):
         if hasattr(obj, 'total_pph23'):
             # PPh23 dipotong dari grand_total (potongan pajak atas dokumen).
             if not is_retur:
-                obj.total_pph23 = money(base * pph23_applied / 100)
+                # === Update #076 — PPh23 PER ITEM (Opsi 1, khusus PO): baris
+                # ber-flag memakai tarif barisnya; baris lain mengikuti tarif
+                # dokumen (bila aktif). Dokumen lain tetap rumus lama. ===
+                if name == 'purchase_order' and obj.details and hasattr(obj.details[0], 'pph23_applicable'):
+                    obj.total_pph23 = _pph23_per_item_po(obj, base, pph23_applied)
+                else:
+                    obj.total_pph23 = money(base * pph23_applied / 100)
             # Retur: total_pph23 tetap nilai tersimpan (cap AUD-12) — cukup
             # pastikan tidak negatif; grand dihitung ulang NET di bawah.
             if obj.total_pph23 < 0:

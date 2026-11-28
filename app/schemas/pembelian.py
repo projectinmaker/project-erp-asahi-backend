@@ -80,13 +80,24 @@ class TransaksiBiayaResponse(TransaksiBiayaBase):
 # PURCHASE ORDER DETAIL
 # ==========================================
 class PurchaseOrderDetailBase(BaseSchema):
-    barang_id: UUID
+    # === Update #076 — barang_id OPSIONAL (item bebas, mirror #032 SO):
+    # baris PO boleh teks bebas (jasa/item di luar master barang) — nama &
+    # satuan diisi pada item_nama/item_satuan. Salah satu dari barang_id
+    # ATAU item_nama wajib (divalidasi di service). ===
+    barang_id: Optional[UUID] = None
+    item_nama: Optional[str] = None
+    item_satuan: Optional[str] = None
     harga: Decimal = Decimal("0")
     qty: int = 0
     diskon: Optional[Decimal] = Decimal("0")
     sub_total: Decimal = Decimal("0")
     # Phase B — UOM on detail
     satuan_id: Optional[UUID] = None
+    # === Update #076 — PPh23 PER ITEM (Opsi 1): baris ber-flag kena PPh23
+    # dengan tarif barisnya sendiri; baris tanpa flag mengikuti tarif
+    # dokumen (bila aktif). total_pph23 dokumen = Σ PPh23 per baris. ===
+    pph23_applicable: bool = False
+    pph23: Decimal = Decimal("2")
     # === Update ASAHI #002 — tracking item PO ke SO + kategori belanja ===
     # Opsional: barang umum/consumable tidak terikat SO. Satu PO bisa memuat
     # baris dari beberapa SO berbeda (relasi per baris, bukan per dokumen).
@@ -246,6 +257,51 @@ class PurchaseOrderResponse(PurchaseOrderBase):
 
 
 # ==========================================
+# === Update #076 — IMPORT / EXPORT DETAIL BARANG PO (form Pesanan Pembelian) ===
+# Parse file Excel (kolom: Barang, Satuan, QTY, Harga) → baris siap masuk
+# form PO; barang/satuan di-resolve server-side terhadap master.
+# ==========================================
+class PurchaseOrderDetailParsedRow(BaseSchema):
+    """Satu baris hasil parse import detail barang PO (siap dimasukkan form).
+
+    barangId kosong + itemNama terisi → baris item bebas (teks bebas).
+    """
+    barang_id: Optional[UUID] = None
+    kode_barang: Optional[str] = None
+    nama_barang: Optional[str] = None
+    item_nama: Optional[str] = None
+    item_satuan: Optional[str] = None
+    satuan_id: Optional[UUID] = None
+    satuan_nama: Optional[str] = None
+    qty: int = 0
+    harga: Decimal = Decimal("0")
+
+
+class PurchaseOrderDetailParseResult(BaseSchema):
+    """Hasil parse import detail barang PO (mirror ImportResult + rows)."""
+    total_baris: int = 0
+    sukses: int = 0
+    gagal: int = 0
+    errors: List[dict] = []
+    rows: List[PurchaseOrderDetailParsedRow] = []
+
+
+class PurchaseOrderDetailExportRow(BaseSchema):
+    """Satu baris detail barang PO untuk export Excel (dari form).
+
+    barangId/satuanId di-resolve menjadi nama oleh backend; baris bebas
+    cukup mengirim itemNama/itemSatuan.
+    """
+    barang_id: Optional[UUID] = None
+    item_nama: Optional[str] = None
+    item_satuan: Optional[str] = None
+    satuan_id: Optional[UUID] = None
+    qty: int = 0
+    harga: Decimal = Decimal("0")
+    diskon: Optional[Decimal] = Decimal("0")
+
+
+# ==========================================
 # === Update #037 — DETAIL ROP (kolam belanja PIC Pembelian) ===
 # Satu baris = satu item ROP (DIBUAT). Qty belanja otomatis = kekurangan
 # (qty diminta − stok gudang). Status belanja derived dari PO aktif.
@@ -369,7 +425,11 @@ class PartStokMenipisPoDraftResponse(BaseSchema):
 # PURCHASE INVOICE DETAIL
 # ==========================================
 class PurchaseInvoiceDetailBase(BaseSchema):
-    barang_id: UUID
+    # === Update #076 — barang_id OPSIONAL (item bebas dari baris PO bebas,
+    # mirror #032 sales_invoice_detail): baris jasa/item di luar master. ===
+    barang_id: Optional[UUID] = None
+    item_nama: Optional[str] = None
+    item_satuan: Optional[str] = None
     harga: Decimal = Decimal("0")
     qty: int = 0
     diskon: Optional[Decimal] = Decimal("0")
@@ -488,7 +548,11 @@ class PurchaseInvoiceResponse(PurchaseInvoiceBase):
 # PURCHASE RETUR DETAIL
 # ==========================================
 class PurchaseReturDetailBase(BaseSchema):
-    barang_id: UUID
+    # === Update #076 — barang_id OPSIONAL (item bebas dari invoice/PO bebas):
+    # retur baris bebas tidak menggerakkan stok. ===
+    barang_id: Optional[UUID] = None
+    item_nama: Optional[str] = None
+    item_satuan: Optional[str] = None
     harga: Decimal = Decimal("0")
     qty: int = 0
     sub_total: Decimal = Decimal("0")
@@ -574,9 +638,14 @@ class PurchaseReturResponse(PurchaseReturBase):
 class PenerimaanBarangDetailBase(BaseSchema):
     harga_perolehan: Optional[Decimal] = None
     tanggal_kedaluwarsa: Optional[date] = None
-    barang_id: UUID
+    # === Update #076 — barang_id & satuan_id OPSIONAL (item bebas dari baris
+    # PO bebas, mirror #041 pengiriman_barang_detail): baris barang NULL
+    # tidak menggerakkan stok saat penerimaan difinalisasi. ===
+    barang_id: Optional[UUID] = None
+    item_nama: Optional[str] = None
+    item_satuan: Optional[str] = None
     qty: int = 0
-    satuan_id: UUID
+    satuan_id: Optional[UUID] = None
     # === Phase 5 — source-line trace (Roadmap §19): link ke baris PO sumber ===
     # (dipakai fitur tarik-data + hitung sisa terima per PO line)
     purchase_order_detail_id: UUID | None = None
@@ -649,11 +718,17 @@ class PurchaseOrderSisaDetailResponse(BaseSchema):
     qtyTerfaktur = SUM invoice (status DIPROSES/SELESAI) via dua jalur link
     (purchase_order_detail_id langsung ATAU penerimaan_barang_detail_id dari
     penerimaan baris PO ini) — mirror purchase_validation.get_qty_invoiced_for_po_detail.
+
+    Update #076: barang_id kini opsional (baris item bebas) — itemNama/
+    itemSatuan menyertai supaya form tarik-data bisa menampilkan nama baris
+    bebas; pph23Applicable/pph23 per baris ikut dikirim (info tarif PO).
     """
     purchase_order_detail_id: UUID
-    barang_id: UUID
+    barang_id: UUID | None = None
     kode_barang: str | None = None
     nama_barang: str | None = None
+    item_nama: str | None = None
+    item_satuan: str | None = None
     satuan_id: UUID | None = None
     satuan_nama: str | None = None
     qty_pesanan: int
@@ -663,6 +738,9 @@ class PurchaseOrderSisaDetailResponse(BaseSchema):
     sisa_faktur: int
     harga: float
     diskon: float
+    # === Update #076 — PPh23 per item ikut terbawa (info baris PO). ===
+    pph23_applicable: bool = False
+    pph23: float = 0
 
 
 class PurchaseOrderSisaResponse(BaseSchema):

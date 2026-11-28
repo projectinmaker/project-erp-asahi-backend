@@ -4,10 +4,10 @@ PurchaseOrder, PurchaseInvoice, PurchaseRetur, PenerimaanBarang, LPPB.
 """
 
 from datetime import date, datetime
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
@@ -41,6 +41,8 @@ from app.schemas.pembelian import (
     # === Update #043 — Part Stok Menipis (restock PO draft) ===
     PartStokMenipisItemResponse, PartStokMenipisPoDraftCreate,
     PartStokMenipisPoDraftResponse,
+    # === Update #076 — import/export detail barang PO (form) ===
+    PurchaseOrderDetailParseResult, PurchaseOrderDetailExportRow,
 )
 from app.services import pembelian_service as svc
 from app.services import lppb_service as lppb_svc
@@ -132,15 +134,191 @@ def create_purchase_order(
             pic_supplier=data_in.pic_supplier,
             pic_supplier_telepon=data_in.pic_supplier_telepon,
         )
-        # === Update #071 — finalisasi kini mengikuti konfigurasi persetujuan
-        # (Preferensi ▸ Persetujuan). Jenis Pembelian belum diekspos
-        # konfigurasinya → perilaku tetap seperti #043: langsung final
-        # untuk semua user (direct_complete mengecek konfigurasi). ===
-        workflow_service.direct_complete(db, current_user, 'purchase_order', obj.id)
+        # === Update #076 — PO TIDAK LAGI AUTO-FINALISASI saat dibuat.
+        # PO manual kini berhenti di DRAFT (paritas PO hasil ROP/restock —
+        # keputusan user #076): user memfinalisasi lewat tombol "Finalisasi"
+        # (POST /purchase-order/{id}/finalize) setelah selesai mengoreksi
+        # detail barang. Selama DRAFT, PO tetap bisa diedit berkali-kali. ===
         db.refresh(obj)
         return obj
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
+@router.get("/purchase-order/detail/import-template")
+def purchase_order_detail_import_template(
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """=== Update #076 — template Excel import detail barang PO (form). ===
+
+    Kolom: BARANG (kode ATAU nama master — atau nama item bebas bila tidak
+    ditemukan di master), SATUAN (nama satuan), QTY, HARGA. Baris tidak
+    wajib berurut — pencocokan kolom berdasar NAMA (header), bukan posisi.
+    """
+    from app.services.excel_service import workbook_from_rows, add_instructions_sheet
+    from fastapi.responses import StreamingResponse
+    wb = workbook_from_rows(
+        ["BARANG", "SATUAN", "QTY", "HARGA"],
+        [],
+        sheet="Data",
+    )
+    add_instructions_sheet(wb, [
+        ["Kolom", "Wajib", "Tipe Data", "Keterangan"],
+        ["BARANG", "Ya", "Teks", "Kode ATAU nama barang master; bila tidak cocok dengan master, baris dibuat sebagai ITEM BEBAS (teks bebas)"],
+        ["SATUAN", "Tidak", "Teks", "Nama satuan master (mis. PCS, KG); dikosongkan boleh"],
+        ["QTY", "Ya", "Bilangan bulat", "Jumlah dipesan"],
+        ["HARGA", "Ya", "Angka", "Harga satuan (tanpa Rp)"],
+    ])
+    from app.services.excel_service import workbook_to_stream
+    return StreamingResponse(
+        workbook_to_stream(wb),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="template-import-detail-po.xlsx"'},
+    )
+
+
+@router.post("/purchase-order/detail/parse-import", response_model=PurchaseOrderDetailParseResult)
+def parse_purchase_order_detail_import(
+    file: UploadFile = File(..., description="File Excel .xlsx (kolom: Barang, Satuan, QTY, Harga)"),
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """=== Update #076 — parse file import detail barang PO → baris form. ===
+
+    Barang dicocokkan terhadap master: kode EXACT (case-insensitive), lalu
+    nama EXACT. Tidak cocok → baris ITEM BEBAS (teks bebas, namaBarang
+    kosong — nama teks tersimpan di itemNama). Satuan dicocokkan per NAMA
+    (opsional). Error per baris tidak membatalkan baris lain.
+    """
+    from app.models.master.barang import Barang
+    from app.models.master.satuan import Satuan
+    from app.utils.excel_import import (
+        load_import_sheet, get_col, cell_str, cell_int, cell_decimal,
+    )
+    content = file.file.read()
+    header_map, rows = load_import_sheet(content)
+    required = {"barang": "Barang", "qty": "QTY", "harga": "Harga"}
+    missing = [label for key, label in required.items() if key not in header_map]
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Kolom wajib tidak ditemukan: {', '.join(missing)} — gunakan template import",
+        )
+
+    # Cache resolve master sekali (hindari query per baris).
+    barangs = db.query(Barang).all()
+    by_kode = {(b.kode or "").strip().lower(): b for b in barangs}
+    by_nama = {(b.nama or "").strip().lower(): b for b in barangs}
+    satuans = db.query(Satuan).all()
+    satuan_by_nama = {(s.nama or "").strip().lower(): s for s in satuans}
+
+    result_rows = []
+    errors = []
+    for idx, raw in enumerate(rows, start=2):
+        label = f"Baris {idx}"
+        barang_txt = cell_str(get_col(raw, header_map, "barang"))
+        satuan_txt = cell_str(get_col(raw, header_map, "satuan"))
+        if not barang_txt and not satuan_txt:
+            continue  # baris kosong sepenuhnya — dilewati
+        try:
+            qty = cell_int(get_col(raw, header_map, "qty"))
+            harga = cell_decimal(get_col(raw, header_map, "harga"))
+            if qty is None or qty <= 0:
+                raise ValueError("QTY wajib diisi (> 0)")
+            if harga is None or harga < 0:
+                raise ValueError("HARGA wajib diisi (≥ 0)")
+            barang = by_kode.get(barang_txt.lower()) or by_nama.get(barang_txt.lower())
+            satuan = satuan_by_nama.get(satuan_txt.lower()) if satuan_txt else None
+            if barang is not None:
+                result_rows.append({
+                    "barang_id": barang.id,
+                    "kode_barang": barang.kode,
+                    "nama_barang": barang.nama,
+                    "item_nama": None,
+                    "item_satuan": satuan_txt if satuan is None and satuan_txt else None,
+                    "satuan_id": satuan.id if satuan else None,
+                    "satuan_nama": satuan.nama if satuan else satuan_txt,
+                    "qty": qty,
+                    "harga": harga,
+                })
+            else:
+                # Item bebas (teks bebas) — nama teks dari kolom BARANG.
+                if not barang_txt:
+                    raise ValueError("Kolom Barang wajib diisi")
+                result_rows.append({
+                    "barang_id": None,
+                    "kode_barang": None,
+                    "nama_barang": None,
+                    "item_nama": barang_txt,
+                    "item_satuan": satuan_txt,
+                    "satuan_id": None,
+                    "satuan_nama": satuan_txt,
+                    "qty": qty,
+                    "harga": harga,
+                })
+        except ValueError as exc:
+            errors.append({"baris": idx, "pesan": f"{label}: {exc}"})
+
+    return {
+        "total_baris": len(rows),
+        "sukses": len(result_rows),
+        "gagal": len(errors),
+        "errors": errors,
+        "rows": result_rows,
+    }
+
+
+@router.post("/purchase-order/detail/export")
+def export_purchase_order_detail(
+    rows: List[PurchaseOrderDetailExportRow],
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """=== Update #076 — export detail barang PO (dari form) ke Excel. ===
+
+    Body = baris detail saat ini di form (create/edit). barangId/satuanId
+    di-resolve menjadi kode+nama barang & nama satuan; baris item bebas
+    memakai itemNama/itemSatuan. Kolom export: BARANG, SATUAN, QTY, HARGA,
+    DISKON %, SUBTOTAL.
+    """
+    from app.models.master.barang import Barang
+    from app.models.master.satuan import Satuan
+    from app.services.excel_service import workbook_from_rows, workbook_to_stream
+    from fastapi.responses import StreamingResponse
+
+    barang_ids = {r.barang_id for r in rows if r.barang_id}
+    satuan_ids = {r.satuan_id for r in rows if r.satuan_id}
+    barang_map = {b.id: b for b in db.query(Barang).filter(Barang.id.in_(barang_ids))} if barang_ids else {}
+    satuan_map = {s.id: s for s in db.query(Satuan).filter(Satuan.id.in_(satuan_ids))} if satuan_ids else {}
+
+    data_rows = []
+    for r in rows:
+        barang = barang_map.get(r.barang_id) if r.barang_id else None
+        if barang is not None:
+            label = f"{barang.kode} - {barang.nama}"
+        else:
+            label = (r.item_nama or "").strip() or "(tanpa nama)"
+        satuan = satuan_map.get(r.satuan_id) if r.satuan_id else None
+        satuan_label = satuan.nama if satuan else ((r.item_satuan or "").strip() or "")
+        diskon_pct = float(r.diskon or 0)
+        sub_total = float(r.harga or 0) * r.qty * (1 - diskon_pct / 100)
+        data_rows.append([label, satuan_label, r.qty, float(r.harga or 0), diskon_pct, sub_total])
+
+    wb = workbook_from_rows(
+        ["BARANG", "SATUAN", "QTY", "HARGA", "DISKON %", "SUBTOTAL"],
+        data_rows,
+        sheet="Data",
+        number_columns={2},
+        decimal_columns={3, 4, 5},
+    )
+    from datetime import datetime as _dt
+    stamp = _dt.now().strftime("%Y%m%d-%H%M")
+    return StreamingResponse(
+        workbook_to_stream(wb),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="detail-barang-po-{stamp}.xlsx"'},
+    )
 
 
 @router.get("/purchase-order/tersedia")
@@ -508,6 +686,11 @@ def get_purchase_order_sisa(
       dari penerimaan baris PO tersebut.
     - sisaTerima = qtyPesanan - qtyDiterima (min 0);
       sisaFaktur = qtyPesanan - qtyTerfaktur (min 0).
+
+    Update #076: pilihan pajak PO (PPN/PPh23) kini benar-benar terisi dari
+    dokumen (bug lama: field dideklarasikan schema tapi tidak dikirim —
+    form Invoice selalu menerima default). Baris item bebas (barang NULL)
+    menyertai itemNama/itemSatuan; tarif PPh23 per baris ikut terkirim.
     """
     po = svc.get_purchase_order_by_id(db, po_id)
     if not po:
@@ -522,6 +705,9 @@ def get_purchase_order_sisa(
             "barang_id": d.barang_id,
             "kode_barang": d.barang.kode if d.barang else None,
             "nama_barang": d.barang.nama if d.barang else None,
+            # === Update #076 — baris item bebas: nama/satuan snapshot ===
+            "item_nama": d.item_nama,
+            "item_satuan": d.item_satuan,
             "satuan_id": d.satuan_id,
             "satuan_nama": d.satuan.nama if d.satuan else None,
             "qty_pesanan": d.qty,
@@ -531,6 +717,9 @@ def get_purchase_order_sisa(
             "sisa_faktur": max(d.qty - qty_terfaktur, 0),
             "harga": float(d.harga or 0),
             "diskon": float(d.diskon or 0),
+            # === Update #076 — PPh23 per baris (info tarif PO) ===
+            "pph23_applicable": bool(d.pph23_applicable),
+            "pph23": float(d.pph23 or 0),
         })
 
     return {
@@ -539,6 +728,13 @@ def get_purchase_order_sisa(
         "no_pesanan": po.no_pesanan,
         "alamat": po.alamat,
         "syarat_bayar_id": po.syarat_bayar_id,
+        # === Update #076 — bug fix: pajak PO kini benar terkirim (sebelumnya
+        # schema default yang selalu dipakai form Invoice — tidak pernah
+        # mewarisi setting PO). ===
+        "ppn": po.ppn,
+        "ppn_applicable": po.ppn_applicable,
+        "pph23": po.pph23,
+        "pph23_applicable": po.pph23_applicable,
         "details": details,
     }
 
@@ -556,15 +752,13 @@ def update_purchase_order(
     PPIC — update ASAHI #3, dan PIC Gudang — update ASAHI #002) diteruskan ke
     service. ``details`` (update ASAHI #002) kini DIDUKUNG: mengganti seluruh
     baris barang termasuk relasi SO per baris & jenis pembelian — hanya
-    untuk PO DRAFT yang belum ditaut penerimaan/invoice/retur; total
+    untuk PO yang belum ditaut penerimaan/invoice/retur; total
     dihitung ulang server setelah replace.
 
-    Update #043 — SETELAH update tersimpan, PO difinalisasi (force=True)
-    untuk SEMUA user: PO draft hasil ROP/restock "tetap DRAFT sampai diedit
-    & disimpan baru final" (keputusan user); PO terminal berhenti di
-    APPROVED seperti perilaku create (direct_complete idempotent terhadap
-    dokumen yang sudah bergerak). Gagal finalisasi → 400 dengan pesan
-    errornya — hasil update TIDAK ditelan, dokumen tetap tersimpan DRAFT.
+    === Update #076 — PO TIDAK LAGI AUTO-FINALISASI setelah disimpan (perilaku
+    #043/#071 dihapus). PO tetap DRAFT setelah edit — user memfinalisasi
+    lewat tombol "Finalisasi" (POST /purchase-order/{id}/finalize) bila
+    sudah yakin. Selama DRAFT, PO bisa diedit berkali-kali. ===
     """
     item = svc.get_purchase_order_by_id(db, po_id)
     if not item:
@@ -573,13 +767,42 @@ def update_purchase_order(
     update_data = _service_kwargs(svc.update_purchase_order, data_in.model_dump(exclude_unset=True))
     try:
         obj = svc.update_purchase_order(db, db_obj=item, **update_data)
-        # === Update #071 — finalisasi kini mengikuti konfigurasi persetujuan
-        # (Preferensi ▸ Persetujuan). Jenis Pembelian belum diekspos
-        # konfigurasinya → perilaku tetap seperti #043: langsung final
-        # untuk semua user (direct_complete mengecek konfigurasi). ===
-        workflow_service.direct_complete(db, current_user, 'purchase_order', obj.id)
-        db.refresh(obj)
         return obj
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/purchase-order/{po_id}/finalize", response_model=PurchaseOrderResponse)
+def finalize_purchase_order(
+    po_id: UUID,
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """=== Update #076 — Finalisasi Purchase Order (DRAFT → final). ===
+
+    PO kini berhenti di DRAFT saat dibuat/diedit (paritas PO hasil ROP /
+    Part Stok Menipis — keputusan user #076). Tombol "Finalisasi" di list /
+    form PO memanggil endpoint ini:
+
+    - Persetujuan Purchase Order NON-AKTIF (default) → langsung final
+      (DIPROSES) dalam satu panggilan.
+    - Persetujuan AKTIF (Preferensi ▸ Persetujuan) → masuk antrean approval
+      (PENDING) — menunggu approver.
+
+    Idempotent terhadap PO yang sudah final (tidak error).
+    """
+    item = svc.get_purchase_order_by_id(db, po_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Purchase Order tidak ditemukan")
+    if item.status in (StatusPenjualan.SELESAI, StatusPenjualan.DIBATALKAN):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Purchase Order berstatus {item.status.value} tidak bisa difinalisasi",
+        )
+    try:
+        workflow_service.direct_complete(db, current_user, 'purchase_order', po_id)
+        db.refresh(item)
+        return item
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

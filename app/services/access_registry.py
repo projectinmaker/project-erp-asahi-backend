@@ -762,6 +762,12 @@ _EXPLICIT = {
     # LPPB — "Selesaikan" (finalisasi DRAFT → SELESAI, update ASAHI #005).
     # Dipetakan ke execute (hak finalisasi), selaras goods_receipt.
     'selesaikan_lppb': 'purchase.lppb.execute',
+    # === Update #076 — Pembelian: finalisasi PO manual (DRAFT → final).
+    # Aksi finalisasi dokumen dipetakan ke submit (paritas pola persetujuan).
+    'finalize_purchase_order': 'purchase.purchase_order.submit',
+    # === Update #076 — export detail barang PO dari form (POST dengan body
+    # baris form — prefix-matching menghasilkan .edit; export lebih tepat). ===
+    'export_purchase_order_detail': 'purchase.purchase_order.export',
 }
 
 # Router yang permission-nya ditegakkan di SERVICE (bukan router gate).

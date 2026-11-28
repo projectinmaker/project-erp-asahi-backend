@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Numeric, Integer, ForeignKey
+from sqlalchemy import Column, Numeric, Integer, String, ForeignKey
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from app.database import BaseModel
@@ -9,7 +9,12 @@ class PurchaseInvoiceDetail(BaseModel, BaseMixin):
     __tablename__ = "purchase_invoice_detail"
 
     purchase_invoice_id = Column(UUID(as_uuid=True), ForeignKey("purchase_invoice.id"), nullable=False)
-    barang_id = Column(UUID(as_uuid=True), ForeignKey("barang.id"), nullable=False)
+    # === Update #076 — barang_id OPSIONAL (item bebas dari baris PO bebas,
+    # mirror sales_invoice_detail #032): baris jasa/item di luar master barang.
+    # Nama & satuan tersimpan snapshot di item_nama/item_satuan. ===
+    barang_id = Column(UUID(as_uuid=True), ForeignKey("barang.id"), nullable=True, index=True)
+    item_nama = Column(String(200), nullable=True)
+    item_satuan = Column(String(50), nullable=True)
     harga = Column(Numeric(18, 2), default=0, nullable=False)
     qty = Column(Integer, default=0, nullable=False)
     diskon = Column(Numeric(5, 2), default=0, nullable=True)
@@ -45,6 +50,7 @@ class PurchaseInvoiceDetail(BaseModel, BaseMixin):
 
     # Update #5 — nama satuan baris (kolom Satuan di cetakan FE): pakai satuan
     # baris invoice (Phase D) bila ada, fallback ke satuan dasar barang.
+    # Update #076 — baris item bebas (barang NULL): pakai snapshot item_satuan.
     @property
     def satuan_nama(self) -> str | None:
         if self.satuan is not None:
@@ -52,4 +58,4 @@ class PurchaseInvoiceDetail(BaseModel, BaseMixin):
         barang = self.barang
         if barang is not None and barang.satuan is not None:
             return barang.satuan.nama
-        return None
+        return self.item_satuan

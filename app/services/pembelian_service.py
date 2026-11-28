@@ -71,6 +71,8 @@ def _validate_po_detail_refs(db: Session, details_data: list) -> None:
     - Update #037: ``rop_item_id`` (opsional) harus merujuk baris ROP yang
       ada — jejak baris PO berasal dari ROP mana (status belanja di
       Pembelian → Detail ROP dihitung dari link ini).
+    - Update #076: item bebas — baris TANPA ``barang_id`` wajib punya
+      ``item_nama``; PPh23 per item (tarif 0–100).
     """
     so_ids = set()
     rop_item_ids = set()
@@ -80,6 +82,16 @@ def _validate_po_detail_refs(db: Session, details_data: list) -> None:
             raise ValueError(
                 f"Jenis pembelian tidak valid: {jenis} — gunakan CONSUMABLE, PROJECT, ASSET, atau ATK"
             )
+        # === Update #076 — item bebas: barang_id ATAU item_nama wajib. ===
+        if not d.get("barang_id"):
+            if not (d.get("item_nama") or "").strip():
+                raise ValueError(
+                    "Baris barang bebas wajib mengisi nama item — pilih dari master barang atau ketik nama item"
+                )
+        # === Update #076 — tarif PPh23 per baris harus 0–100. ===
+        baris_pph23 = d.get("pph23")
+        if baris_pph23 is not None and not (Decimal("0") <= safe_decimal(baris_pph23) <= Decimal("100")):
+            raise ValueError("Tarif PPh23 per baris harus antara 0 dan 100 persen")
         so_id = d.get("sales_order_id")
         if so_id:
             so_ids.add(so_id)
@@ -169,6 +181,40 @@ def _hitung_total_biaya(biaya_data: list) -> Decimal:
     return sum((safe_decimal(b.get("jumlah")) for b in biaya_data), Decimal("0"))
 
 
+def _hitung_total_pph23_per_item(details: list, dasar_pajak: Decimal, pph23_pct: Optional[Decimal], pph23_applicable: bool) -> Decimal:
+    """=== Update #076 — PPh23 per item (Opsi 1). ===
+
+    Baris dengan ``pph23_applicable=True`` kena PPh23 dengan tarif barisnya
+    sendiri (``pph23``); baris TANPA flag mengikuti tarif DOKUMEN (bila
+    ``pph23_applicable`` dokumen aktif). Tidak ada pemotongan ganda —
+    tarif dokumen hanya mengenai baris yang tidak ber-flag.
+
+    Dasar pajak per baris = nilai neto baris (harga × qty − diskon baris)
+    dialokasikan proporsional terhadap dasar pajak dokumen (Σ = dasar pajak).
+    """
+    total = Decimal("0")
+    if not details:
+        # Tanpa detail: fallback perilaku lama (dasar pajak × tarif dokumen).
+        if pph23_applicable and pph23_pct is not None:
+            return dasar_pajak * pph23_pct / Decimal("100")
+        return total
+    total_neto = sum((safe_decimal(d.get("sub_total")) for d in details), Decimal("0"))
+    ada_flag_baris = any(d.get("pph23_applicable") for d in details)
+    if not pph23_applicable and not ada_flag_baris:
+        return total  # PPh23 tidak aktif di level dokumen maupun baris mana pun
+    for d in details:
+        neto = safe_decimal(d.get("sub_total"))
+        baris_dasar = (neto * dasar_pajak / total_neto) if total_neto > 0 else Decimal("0")
+        if d.get("pph23_applicable"):
+            tarif = safe_decimal(d.get("pph23") or 2)
+        elif pph23_applicable and pph23_pct is not None:
+            tarif = pph23_pct
+        else:
+            continue  # baris ini tidak kena PPh23
+        total += baris_dasar * tarif / Decimal("100")
+    return total
+
+
 def _hitung_grand_total(
     sub_total: Decimal,
     total_diskon: Decimal,
@@ -178,19 +224,28 @@ def _hitung_grand_total(
     ppn_applicable: bool = True,
     pph23_pct: Optional[Decimal] = None,
     pph23_applicable: bool = False,
+    # === Update #076 — PPh23 PER ITEM (Opsi 1): detail PO ikut dihitung
+    # (baris ber-flag memakai tarif barisnya; baris lain mengikuti tarif
+    # dokumen — lihat _hitung_total_pph23_per_item). ===
+    details_data: Optional[list] = None,
 ) -> Tuple[Decimal, Decimal, Decimal]:
     """Hitung total_ppn, total_pph23, dan grand_total.
 
     PPN hanya diterapkan bila ppn_applicable; PPh23 hanya dihitung bila
-    pph23_applicable dan memotong grand_total (potongan pajak).
+    pph23_applicable (dokumen) ATAU ada baris ber-flag pph23_applicable,
+    dan memotong grand_total (potongan pajak).
     """
     dasar_pajak = sub_total - total_diskon
     total_ppn = dasar_pajak * (ppn_pct if ppn_applicable else Decimal("0")) / Decimal("100")
-    total_pph23 = (
-        dasar_pajak * pph23_pct / Decimal("100")
-        if (pph23_applicable and pph23_pct is not None)
-        else Decimal("0")
-    )
+    if details_data is not None and (pph23_applicable or any(d.get("pph23_applicable") for d in details_data)):
+        # === Update #076 — PPh23 per item (Opsi 1) ===
+        total_pph23 = _hitung_total_pph23_per_item(details_data, dasar_pajak, pph23_pct, pph23_applicable)
+    else:
+        total_pph23 = (
+            dasar_pajak * pph23_pct / Decimal("100")
+            if (pph23_applicable and pph23_pct is not None)
+            else Decimal("0")
+        )
     grand_total = dasar_pajak + total_ppn + total_biaya_tambahan - total_pph23
     return total_ppn, total_pph23, grand_total
 
@@ -372,6 +427,8 @@ def create_purchase_order(
             ppn_applicable=ppn_applicable,
             pph23_pct=pph23,
             pph23_applicable=pph23_applicable,
+            # === Update #076 — PPh23 per item (Opsi 1) ===
+            details_data=details_data,
         )
 
         # Generate nomor pesanan
@@ -428,7 +485,11 @@ def create_purchase_order(
         for d in details_data:
             detail = PurchaseOrderDetail(
                 purchase_order_id=po.id,
-                barang_id=d["barang_id"],
+                # === Update #076 — barang_id opsional (item bebas): None →
+                # nama/satuan snapshot di item_nama/item_satuan. ===
+                barang_id=d.get("barang_id"),
+                item_nama=(d.get("item_nama") or "").strip() or None,
+                item_satuan=(d.get("item_satuan") or "").strip() or None,
                 harga=Decimal(str(d["harga"])),
                 qty=int(d["qty"]),
                 diskon=safe_decimal(d.get("diskon")),
@@ -445,6 +506,9 @@ def create_purchase_order(
                 jenis_pembelian=(d.get("jenis_pembelian") or "").strip() or None,
                 # === Update #037 — jejak baris ROP sumber (Detail ROP → PO) ===
                 rop_item_id=d.get("rop_item_id"),
+                # === Update #076 — PPh23 per item (Opsi 1) ===
+                pph23_applicable=bool(d.get("pph23_applicable")),
+                pph23=safe_decimal(d.get("pph23") or 2),
             )
             db.add(detail)
 
@@ -577,7 +641,10 @@ def update_purchase_order(
         for d in details:
             db_obj.details.append(
                 PurchaseOrderDetail(
-                    barang_id=d["barang_id"],
+                    # === Update #076 — barang_id opsional (item bebas) ===
+                    barang_id=d.get("barang_id"),
+                    item_nama=(d.get("item_nama") or "").strip() or None,
+                    item_satuan=(d.get("item_satuan") or "").strip() or None,
                     harga=Decimal(str(d["harga"])),
                     qty=int(d["qty"]),
                     diskon=safe_decimal(d.get("diskon")),
@@ -591,6 +658,9 @@ def update_purchase_order(
                     # === Update #037 — jejak baris ROP sumber tetap terjaga saat
                     # PO draft di-edit (FE round-trip ropItemId per baris). ===
                     rop_item_id=d.get("rop_item_id"),
+                    # === Update #076 — PPh23 per item (Opsi 1) ===
+                    pph23_applicable=bool(d.get("pph23_applicable")),
+                    pph23=safe_decimal(d.get("pph23") or 2),
                 )
             )
         db.flush()
@@ -1532,7 +1602,11 @@ def create_purchase_invoice(
         for d in details_data:
             detail = PurchaseInvoiceDetail(
                 purchase_invoice_id=inv.id,
-                barang_id=d["barang_id"],
+                # === Update #076 — barang_id opsional (item bebas dari baris PO
+                # bebas): nama/satuan snapshot ikut tersimpan. ===
+                barang_id=d.get("barang_id"),
+                item_nama=(d.get("item_nama") or "").strip() or None,
+                item_satuan=(d.get("item_satuan") or "").strip() or None,
                 harga=Decimal(str(d["harga"])),
                 qty=int(d["qty"]),
                 diskon=safe_decimal(d.get("diskon")),
@@ -1634,7 +1708,10 @@ def update_purchase_invoice(
         db.flush()
         for d in details:
             db_obj.details.append(PurchaseInvoiceDetail(
-                barang_id=d["barang_id"],
+                # === Update #076 — barang_id opsional (item bebas) ===
+                barang_id=d.get("barang_id"),
+                item_nama=(d.get("item_nama") or "").strip() or None,
+                item_satuan=(d.get("item_satuan") or "").strip() or None,
                 harga=Decimal(str(d["harga"])),
                 qty=int(d["qty"]),
                 diskon=safe_decimal(d.get("diskon")),
@@ -1985,7 +2062,11 @@ def create_purchase_retur(
         for d in details_data:
             detail = PurchaseReturDetail(
                 purchase_retur_id=retur.id,
-                barang_id=d["barang_id"],
+                # === Update #076 — barang_id opsional (item bebas): retur baris
+                # bebas tidak menggerakkan stok (finish_purchase_retur skip). ===
+                barang_id=d.get("barang_id"),
+                item_nama=(d.get("item_nama") or "").strip() or None,
+                item_satuan=(d.get("item_satuan") or "").strip() or None,
                 harga=Decimal(str(d["harga"])),
                 qty=int(d["qty"]),
                 sub_total=Decimal(str(d["sub_total"])),
@@ -2204,9 +2285,14 @@ def create_penerimaan(
                 penerimaan_barang_id=pb.id,
                 harga_perolehan=d.get("harga_perolehan"),
                 tanggal_kedaluwarsa=d.get("tanggal_kedaluwarsa"),
-                barang_id=d["barang_id"],
+                # === Update #076 — barang_id opsional (item bebas dari baris PO
+                # bebas): baris barang NULL tidak menggerakkan stok saat
+                # penerimaan difinalisasi (finish_penerimaan skip). ===
+                barang_id=d.get("barang_id"),
+                item_nama=(d.get("item_nama") or "").strip() or None,
+                item_satuan=(d.get("item_satuan") or "").strip() or None,
                 qty=int(d["qty"]),
-                satuan_id=d["satuan_id"],
+                satuan_id=d.get("satuan_id"),
                 # === Phase 5 — source-line trace (Roadmap §19) ===
                 purchase_order_detail_id=d.get("purchase_order_detail_id"),
             )
@@ -2377,6 +2463,10 @@ def finish_penerimaan(db: Session, db_obj: PenerimaanBarang) -> PenerimaanBarang
 
     # Tambah stok untuk setiap detail barang yang diterima
     for detail in db_obj.details:
+        # === Update #076 — baris item bebas (barang NULL, mis. jasa) tidak
+        # menggerakkan stok — mirror finish_pengiriman (#041) sisi penjualan. ===
+        if detail.barang_id is None:
+            continue
         cost = detail.harga_perolehan
         if cost is None:
             lines = [r for r in db_obj.purchase_order.details if r.barang_id == detail.barang_id]
@@ -2442,6 +2532,10 @@ def finish_purchase_retur(db: Session, db_obj: PurchaseRetur) -> PurchaseRetur:
     prior_returns = db.query(PurchaseRetur).filter_by(purchase_invoice_id=db_obj.purchase_invoice_id, status=StatusPenjualan.SELESAI).all()
     quantities = {}
     for row in db_obj.details:
+        # === Update #076 — baris item bebas (barang NULL) tidak dicek/dikembalikan
+        # stoknya — mirror finish_penerimaan skip. ===
+        if row.barang_id is None:
+            continue
         quantities[row.barang_id] = quantities.get(row.barang_id, 0) + row.qty
     for item_id, quantity in quantities.items():
         purchased = sum(row.qty for row in db_obj.purchase_invoice.details if row.barang_id == item_id)
@@ -2457,6 +2551,9 @@ def finish_purchase_retur(db: Session, db_obj: PurchaseRetur) -> PurchaseRetur:
     #     Persediaan GL tidak digerakkan oleh siklus beli-jual (model
     #     periodik). Stok tetap dikurangi di subledger (StokMutasi). ===
     for detail in db_obj.details:
+        # === Update #076 — baris item bebas (barang NULL) tanpa gerakan stok. ===
+        if detail.barang_id is None:
+            continue
         update_stok_barang(
             db=db,
             barang_id=detail.barang_id,

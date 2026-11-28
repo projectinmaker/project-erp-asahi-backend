@@ -210,3 +210,25 @@ class RequestOrderPartOptionsResponse(BaseSchema):
     sales_orders: List[RopSalesOrderOption] = []
     suppliers: List[SupplierSimpleResponse] = []
     barangs: List[RopBarangOption] = []
+
+
+# ==========================================
+# === Update #076 — IMPORT ITEM FORM ROP (parse Excel → baris form) ===
+# Kolom file: ID PART, DESCRIPTION, MATERIAL, QTY — parsing server-side,
+# baris dikembalikan ke form untuk ditambahkan ke tabel item (tanpa persist).
+# ==========================================
+class RequestOrderPartItemParsedRow(BaseSchema):
+    """Satu baris hasil parse import item ROP (siap dimasukkan form)."""
+    id_part: str
+    description: str
+    material: Optional[str] = None
+    qty: Decimal = Decimal("0")
+
+
+class RequestOrderPartItemParseResult(BaseSchema):
+    """Hasil parse import item ROP (mirror ImportResult + rows)."""
+    total_baris: int = 0
+    sukses: int = 0
+    gagal: int = 0
+    errors: List[dict] = []
+    rows: List[RequestOrderPartItemParsedRow] = []

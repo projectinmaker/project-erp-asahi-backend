@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Optional, Dict, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_db, get_current_user
@@ -19,6 +19,8 @@ from app.schemas.produksi import (
     RequestOrderPartResponse,
     RequestOrderPartListResponse,
     RequestOrderPartOptionsResponse,
+    # === Update #076 — parse import item form ROP ===
+    RequestOrderPartItemParseResult,
 )
 from app.services import produksi_service as svc
 
@@ -97,6 +99,183 @@ def create_request_order_part(
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
+@router.get("/request-order-part/import-template")
+def request_order_part_import_template(
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """=== Update #076 — template Excel import item form ROP. ===
+
+    Kolom: ID PART (wajib), DESCRIPTION (wajib), MATERIAL (opsional),
+    QTY (wajib). Pencocokan kolom berdasar NAMA header — urutan bebas.
+    """
+    from app.services.excel_service import (
+        workbook_from_rows, add_instructions_sheet, workbook_to_stream,
+    )
+    from fastapi.responses import StreamingResponse
+    wb = workbook_from_rows(
+        ["ID PART", "DESCRIPTION", "MATERIAL", "QTY"],
+        [],
+        sheet="Data",
+    )
+    add_instructions_sheet(wb, [
+        ["Kolom", "Wajib", "Tipe Data", "Keterangan"],
+        ["ID PART", "Ya", "Teks", "Kode part (mis. dari drawing/BOM)"],
+        ["DESCRIPTION", "Ya", "Teks", "Deskripsi part"],
+        ["MATERIAL", "Tidak", "Teks", "Spesifikasi material"],
+        ["QTY", "Ya", "Angka", "Jumlah yang diminta"],
+    ])
+    return StreamingResponse(
+        workbook_to_stream(wb),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="template-import-item-rop.xlsx"'},
+    )
+
+
+@router.post("/request-order-part/import-parse", response_model=RequestOrderPartItemParseResult)
+def parse_request_order_part_import(
+    file: UploadFile = File(..., description="File Excel .xlsx (kolom: ID Part, Description, Material, QTY)"),
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """=== Update #076 — parse file import item ROP → baris form ROP. ===
+
+    Parsing server-side (openpyxl) — baris valid dikembalikan sebagai rows
+    untuk DITAMBAHKAN ke tabel item form (tanpa persist; form tetap
+    disimpan user lewat tombol Simpan). Error per baris tidak membatalkan
+    baris lain.
+    """
+    from app.utils.excel_import import load_import_sheet, get_col, cell_str, cell_decimal
+    content = file.file.read()
+    header_map, rows = load_import_sheet(content)
+    required = {"id part": "ID PART", "description": "DESCRIPTION", "qty": "QTY"}
+    missing = [label for key, label in required.items() if key not in header_map]
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Kolom wajib tidak ditemukan: {', '.join(missing)} — gunakan template import",
+        )
+
+    result_rows = []
+    errors = []
+    for idx, raw in enumerate(rows, start=2):
+        id_part = cell_str(get_col(raw, header_map, "id part"))
+        description = cell_str(get_col(raw, header_map, "description"))
+        material = cell_str(get_col(raw, header_map, "material"))
+        if not id_part and not description and not material:
+            continue  # baris kosong sepenuhnya — dilewati
+        label = f"Baris {idx}"
+        try:
+            if not id_part:
+                raise ValueError("Kolom ID PART wajib diisi")
+            if not description:
+                raise ValueError("Kolom DESCRIPTION wajib diisi")
+            qty = cell_decimal(get_col(raw, header_map, "qty"))
+            if qty is None or qty <= 0:
+                raise ValueError("Kolom QTY wajib diisi (> 0)")
+            result_rows.append({
+                "id_part": id_part,
+                "description": description,
+                "material": material,
+                "qty": qty,
+            })
+        except ValueError as exc:
+            errors.append({"baris": idx, "pesan": f"{label}: {exc}"})
+
+    return {
+        "total_baris": len(rows),
+        "sukses": len(result_rows),
+        "gagal": len(errors),
+        "errors": errors,
+        "rows": result_rows,
+    }
+
+
+@router.get("/request-order-part/export")
+def export_request_order_part(
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter status (DRAFT/DIBUAT)"),
+    sales_order_id: Optional[UUID] = Query(None, description="Filter per Sales Order"),
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """=== Update #076 — export daftar ROP tersimpan ke Excel. ===
+
+    Satu baris per ITEM ROP (flat, semua data terbawa — kolom export TIDAK
+    perlu sama dengan kolom import): No ROP, Tanggal, Project, Model,
+    No SO, Pelanggan, No, ID Part, Description, Material, Qty, QS,
+    Keterangan Order, Keterangan Stok, Status, Tanda Tangan (4 kolom),
+    Dibuat Oleh (user), Waktu Dibuat.
+    """
+    from app.services.excel_service import workbook_from_rows, workbook_to_stream
+    from fastapi.responses import StreamingResponse
+    from app.models.transaksi.produksi.request_order_part import (
+        RequestOrderPart, RequestOrderPartItem, StatusRequestOrderPart,
+    )
+
+    q = db.query(RequestOrderPartItem).join(
+        RequestOrderPartItem.request_order_part
+    )
+    if status_filter:
+        try:
+            status_enum = StatusRequestOrderPart(status_filter.upper())
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Status tidak valid: {status_filter}")
+        q = q.filter(RequestOrderPart.status == status_enum)
+    if sales_order_id:
+        q = q.filter(RequestOrderPart.sales_order_id == sales_order_id)
+    items = q.order_by(RequestOrderPartItem.no).all()
+
+    data_rows = []
+    for it in items:
+        rop = it.request_order_part
+        so = rop.sales_order
+        pelanggan = rop.pelanggan
+        creator = rop.creator
+        data_rows.append([
+            rop.no_rop,
+            rop.tanggal.strftime("%d/%m/%Y") if rop.tanggal else None,
+            rop.project_name,
+            rop.model,
+            so.no_pesanan if so else None,
+            f"{pelanggan.kode} - {pelanggan.nama}" if pelanggan else None,
+            it.no,
+            it.id_part,
+            it.description,
+            it.material,
+            float(it.qty or 0),
+            it.qs,
+            it.keterangan_order,
+            it.keterangan_stok,
+            getattr(rop.status, "value", rop.status),
+            rop.dibuat_oleh,
+            rop.diperiksa_oleh,
+            rop.diketahui_oleh,
+            rop.disetujui_oleh,
+            creator.nama_lengkap if creator else None,
+            rop.created_at.strftime("%d/%m/%Y %H:%M") if rop.created_at else None,
+        ])
+
+    wb = workbook_from_rows(
+        [
+            "NO ROP", "TANGGAL", "PROJECT", "MODEL", "NO SO", "PELANGGAN",
+            "NO", "ID PART", "DESCRIPTION", "MATERIAL", "QTY", "QS",
+            "KETERANGAN ORDER", "KETERANGAN STOK", "STATUS",
+            "DIBUAT (TTD)", "DIPERIKSA (TTD)", "DIKETAHUI (TTD)", "DISETUJUI (TTD)",
+            "DIBUAT OLEH (USER)", "WAKTU DIBUAT",
+        ],
+        data_rows,
+        sheet="ROP",
+        decimal_columns={10},
+    )
+    from datetime import datetime as _dt
+    stamp = _dt.now().strftime("%Y%m%d-%H%M")
+    return StreamingResponse(
+        workbook_to_stream(wb),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="daftar-rop-{stamp}.xlsx"'},
+    )
 
 
 @router.get("/request-order-part/{rop_id}", response_model=RequestOrderPartResponse)

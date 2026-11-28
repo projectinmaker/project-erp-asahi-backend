@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Numeric, Integer, String, ForeignKey
+from sqlalchemy import Column, Numeric, Integer, String, Boolean, ForeignKey
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from app.database import BaseModel
@@ -9,7 +9,13 @@ class PurchaseOrderDetail(BaseModel, BaseMixin):
     __tablename__ = "purchase_order_detail"
 
     purchase_order_id = Column(UUID(as_uuid=True), ForeignKey("purchase_order.id"), nullable=False)
-    barang_id = Column(UUID(as_uuid=True), ForeignKey("barang.id"), nullable=False)
+    # === Update #076 — barang_id OPSIONAL (item bebas, mirror #032 SO):
+    # baris PO boleh berupa teks bebas (jasa/item di luar master barang).
+    # Bila NULL, nama & satuan item tersimpan snapshot di item_nama/
+    # item_satuan (dokumen cetak tidak berubah walau master berubah). ===
+    barang_id = Column(UUID(as_uuid=True), ForeignKey("barang.id"), nullable=True, index=True)
+    item_nama = Column(String(200), nullable=True)
+    item_satuan = Column(String(50), nullable=True)
     harga = Column(Numeric(18, 2), default=0, nullable=False)
     qty = Column(Integer, default=0, nullable=False)
     diskon = Column(Numeric(5, 2), default=0, nullable=True)
@@ -33,6 +39,13 @@ class PurchaseOrderDetail(BaseModel, BaseMixin):
     # "sudah dibelanjakan" (derived: SUM qty PO aktif ≠ DIBATALKAN) → PO
     # dibatalkan/dihapus otomatis mengembalikan item ke "belum dibelanjakan".
     rop_item_id = Column(UUID(as_uuid=True), ForeignKey("request_order_part_item.id", name="fk_po_detail_rop_item", ondelete="SET NULL"), nullable=True, index=True)
+
+    # === Update #076 — PPh23 PER ITEM (Opsi 1):
+    # pph23_applicable=True → baris kena PPh23 dengan tarif barisnya sendiri
+    # (pph23). Baris TANPA flag mengikuti tarif level dokumen (bila aktif).
+    # total_pph23 dokumen = Σ PPh23 per baris (document_totals.refresh_totals). ===
+    pph23_applicable = Column(Boolean, nullable=False, default=False, server_default="false")
+    pph23 = Column(Numeric(5, 2), default=2, nullable=False, server_default="2")
 
     # Relationships
     purchase_order = relationship("PurchaseOrder", back_populates="details")
