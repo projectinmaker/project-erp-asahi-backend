@@ -144,7 +144,17 @@ def get_invoice_settlement(jenis: Jenis, invoice_id: UUID, as_of: Optional[date]
     obj = db.get(svc.invoice_model(jenis), invoice_id)
     if obj is None:
         raise HTTPException(404, 'Invoice tidak ditemukan')
-    day = as_of or svc.today()
+    # === Update #077 — tanpa asOf EKSPLISIT, JANGAN pakai cutoff implisit
+    # "per hari ini" (mirror fix #066 pada get_outstanding/export_tagihan):
+    # invoice yang tanggalnya SETELAH hari ini — mis. invoice KEDUA atas SO
+    # ber-DO parsial yang dibuat dengan tanggal DO berikutnya (beda tanggal) —
+    # selama ini dianggap BELUM_EFEKTIF oleh balances() sehingga kolom
+    # "Status Bayar" di daftar invoice kosong ("—"), padahal seharusnya
+    # "Belum Dibayar" seperti invoice pertama. Setelah dibayar (penuh /
+    # sebagian lewat penerimaan), status komputasi tetap LUNAS / PARSIAL
+    # karena saldo dihitung dari alokasi pembayaran aktif. as_of_date pada
+    # response tetap diisi (fallback hari ini) demi kompatibilitas field. ===
+    day = as_of
     data = svc.balances(db, [obj], day)[obj.id]
     from app.models.transaksi.payment_allocation import PaymentAllocation
     invoice_fk = PaymentAllocation.sales_invoice_id if jenis == 'piutang' else PaymentAllocation.purchase_invoice_id
@@ -156,7 +166,7 @@ def get_invoice_settlement(jenis: Jenis, invoice_id: UUID, as_of: Optional[date]
         history.append({'paymentId': str(payment.id), 'noBukti': payment.no_bukti, 'tanggal': payment.tanggal,
                         'nilai': str(allocation.nilai), 'status': getattr(payment.status, 'value', payment.status),
                         'dihitung': payment.id in active})
-    return {**data, 'as_of_date': day, 'pembayaran': history}
+    return {**data, 'as_of_date': day or svc.today(), 'pembayaran': history}
 
 
 @router.post('/{jenis}', response_model=SettlementResponse, status_code=201)

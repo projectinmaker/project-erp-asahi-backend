@@ -704,7 +704,12 @@ def get_purchase_order_sisa(
             "purchase_order_detail_id": d.id,
             "barang_id": d.barang_id,
             "kode_barang": d.barang.kode if d.barang else None,
-            "nama_barang": d.barang.nama if d.barang else None,
+            # === Update #077 — nama baris PREFERENSI OVERRIDE item_nama:
+            # baris PO hasil alur Detail ROP bisa diedit namanya di PO
+            # (menyesuaikan penamaan supplier/pabrikan) tanpa melepas link
+            # barang master — Penerimaan/Invoice/LPPB mengikuti nama itu.
+            # Baris item bebas tetap nama teks bebasnya (barang NULL). ===
+            "nama_barang": (d.item_nama or (d.barang.nama if d.barang else None)),
             # === Update #076 — baris item bebas: nama/satuan snapshot ===
             "item_nama": d.item_nama,
             "item_satuan": d.item_satuan,

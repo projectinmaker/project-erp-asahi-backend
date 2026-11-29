@@ -20,6 +20,8 @@ from app.models.transaksi.penjualan.sales_invoice import SalesInvoice
 from app.models.transaksi.penjualan.pengiriman_barang import PengirimanBarang
 from app.models.detail.sales_invoice_detail import SalesInvoiceDetail
 from app.models.detail.pengiriman_barang_detail import PengirimanBarangDetail
+# === Update #077 — dipakai filter sisa live pada /sales-order/tersedia ===
+from app.models.detail.sales_order_detail import SalesOrderDetail
 # === Update #063 — model untuk endpoint "tersedia" retur & tukar faktur. ===
 from app.models.detail.sales_retur_detail import SalesReturDetail
 from app.models.transaksi.penjualan.sales_retur import SalesRetur
@@ -119,9 +121,13 @@ def get_sales_order_tersedia(
     lagi — status harus akurat biar tidak terpanggil lagi"):
 
     - untuk=pengiriman : SO non-DIBATALKAN yang masih ada baris belum
-      terkirim penuh (kolom fulfillment_status ≠ FULFILLED/CLOSED; NULL
-      dianggap masih terbuka). Berbasis kolom (murah) — nilainya
-      di-maintain _refresh_fulfillment_status (Update #7 M-05).
+      terkirim penuh. === Update #077 — kini dihitung LANGSUNG dari Σ qty
+      pengiriman DIPROSES/SELESAI per baris SO (paritas endpoint /sisa &
+      validasi over-delivery), bukan lagi mengandalkan kolom
+      fulfillment_status: SO lama (kolom NULL) / SO ber-DO DIPROSES yang
+      seluruh barisnya sudah terkirim kini benar-benar hilang dari
+      dropdown (permintaan user: "yang sudah terpakai jangan tampil").
+      CLOSED (penutupan manual) tetap disembunyikan. ===
     - untuk=invoice    : SO non-DIBATALKAN yang masih punya SISA NILAI
       tagih = grand_total − Σ nilai-tagih invoice non-batal > 0.005
       (nilai-tagih = dp_pelunasan bila > 0, selain itu sub_total —
@@ -205,13 +211,44 @@ def get_sales_order_tersedia(
         ]
     else:
         # pengiriman — masih ada baris yang belum terkirim penuh.
-        # NULL fulfillment_status (SO lama) dianggap masih terbuka.
+        # === Update #077 — sisa dihitung LANGSUNG dari pengiriman berstatus
+        # DIPROSES/SELESAI (paritas /sales-order/{id}/sisa + validasi
+        # over-delivery), bukan lagi mengandalkan kolom fulfillment_status
+        # saja. Alasan: (1) SO lama yang kolomnya NULL selalu dianggap
+        # "masih terbuka" sehingga SO yang sudah 100% terkirim tetap muncul
+        # di dropdown form DO; (2) DO yang masih DIPROSES (finalisasi gagal)
+        # mengurangi sisa kirim tetapi TIDAK menaikkan fulfillment_status
+        # (perhitungan kolom hanya membaca DO SELESAI) — SO tampil padahal
+        # semua barisnya sudah terkirim. Kini: SO tampil bila ADA baris
+        # dengan qty − Σ terkirim > 0; CLOSED (penutupan manual) tetap
+        # disembunyikan. Mirror pola set-based /pembelian/purchase-order/
+        # tersedia #063. ===
+        terkirim_sq = (
+            db.query(
+                PengirimanBarangDetail.sales_order_detail_id.label("sod_id"),
+                sa_func.coalesce(sa_func.sum(PengirimanBarangDetail.qty), 0).label("terkirim"),
+            )
+            .join(PengirimanBarang, PengirimanBarangDetail.pengiriman_id == PengirimanBarang.id)
+            .filter(PengirimanBarang.status.in_([StatusPenjualan.DIPROSES, StatusPenjualan.SELESAI]))
+            .group_by(PengirimanBarangDetail.sales_order_detail_id)
+            .subquery()
+        )
+        sisa_exists = (
+            db.query(SalesOrderDetail.id)
+            .outerjoin(terkirim_sq, terkirim_sq.c.sod_id == SalesOrderDetail.id)
+            .filter(
+                SalesOrderDetail.sales_order_id == SalesOrder.id,
+                SalesOrderDetail.qty - sa_func.coalesce(terkirim_sq.c.terkirim, 0) > 0,
+            )
+            .exists()
+        )
         rows = (
             base.filter(
                 sa_or(
                     SalesOrder.fulfillment_status.is_(None),
-                    ~SalesOrder.fulfillment_status.in_(["FULFILLED", "CLOSED"]),
-                )
+                    SalesOrder.fulfillment_status != "CLOSED",
+                ),
+                sisa_exists,
             )
             .order_by(SalesOrder.created_at.desc())
             .limit(limit)
@@ -351,7 +388,11 @@ def get_sales_order_sisa(
             "item_satuan": d.item_satuan,
             "is_bebas": is_bebas,
             "kode_barang": d.barang.kode if d.barang else None,
-            "nama_barang": (d.barang.nama if d.barang else d.item_nama),
+            # === Update #077 — nama baris PREFERENSI OVERRIDE item_nama
+            # (nama item di SO boleh diedit saat menarik penawaran — bisa
+            # beda dari nama master barang demi mengikuti penamaan PO
+            # pelanggan); tanpa override → nama master. ===
+            "nama_barang": (d.item_nama or (d.barang.nama if d.barang else None)),
             "satuan_id": d.satuan_id,
             "satuan_nama": (d.satuan.nama if d.satuan else d.item_satuan),
             "qty_pesanan": d.qty,
@@ -398,10 +439,13 @@ def update_sales_order(
     db: Session = Depends(get_current_db),
     current_user: Pengguna = Depends(get_current_user),
 ):
-    """Update data Sales Order (header only).
+    """Update data Sales Order (header + opsional replace detail).
 
-    Field schema yang tidak didukung service (details/customer_po_*/currency)
-    diabaikan agar tidak memicu HTTP 500 — update bersifat header-only.
+    === Update #077 — field ``details`` kini DIPROSES service (sebelumnya
+    header-only dan details diabaikan diam-diam): mengganti seluruh baris
+    barang bila belum ada DO/invoice yang menaut barisnya (mirror PUT
+    purchase-order). Field schema lain yang tidak didukung service
+    (customer_po_*/currency) tetap diabaikan. ===
     """
     item = svc.get_sales_order_by_id(db, so_id)
     if not item:
@@ -1055,7 +1099,9 @@ def get_pengiriman_sisa(
             "item_nama": d.item_nama,
             "item_satuan": d.item_satuan,
             "kode_barang": d.barang.kode if d.barang else None,
-            "nama_barang": d.barang.nama if d.barang else d.item_nama,
+            # === Update #077 — preferensi nama override item_nama (mirror
+            # /sales-order/{id}/sisa): DO/invoice mengikuti nama pada SO. ===
+            "nama_barang": (d.item_nama or (d.barang.nama if d.barang else None)),
             "satuan_id": d.satuan_id,
             "satuan_nama": d.satuan.nama if d.satuan else d.item_satuan,
             "qty_kirim": d.qty,
@@ -1324,18 +1370,28 @@ def get_penawaran_untuk_so(
 ):
     """Daftar penawaran yang bisa dipilih saat membuat Sales Order — #032.
 
-    Hanya DRAFT / SELESAI (SELESAI tetap bisa — REPEAT ORDER: satu penawaran
-    boleh dipakai beberapa SO). DIREVISI & DIBATALKAN tidak ditawarkan.
-    Form SO memakai ini untuk auto-isi pelanggan + item (barang master &
-    item bebas) + harga saat "Pilih Penawaran".
+    Hanya DRAFT / SELESAI yang dikembalikan service (DIREVISI &
+    DIBATALKAN tidak ditawarkan).
 
-    === Update #047 — penawaran yang SUDAH TERPAKAI PENUH tidak
-    ditawarkan lagi (permintaan user: dokumen sumber yang sudah dipakai
-    tidak tampil di dropdown narik data). Aturan: tampil bila (belum
-    pernah dipakai) ATAU (masih punya sisa nilai — mis. SO-nya dibatalkan
-    sehingga sisanya kembali). Tombol "Buat SO" di daftar penawaran
-    tetap bisa dipakai untuk repeat order apa pun statusnya. ===
+    === Update #077 — penawaran yang SUDAH TERPAKAI tidak ditawarkan lagi
+    (permintaan user: "saat membuat sales order dokumen penawaran yang
+    sudah terpakai masih muncul — seharusnya tidak muncul"). Aturan baru
+    menggantikan #047 ("masih tampil bila ada sisa nilai"): penawaran yang
+    sudah punya SO aktif (non-DIBATALKAN) TIDAK muncul di dropdown form SO.
+    Bila satu-satunya SO-nya dibatalkan, penawaran otomatis tampil kembali
+    (tidak ada SO aktif yang memakainya). Tombol "Buat SO" di daftar
+    penawaran tetap tersedia sebagai jalur repeat order yang eksplisit. ===
     """
+
+    def _punya_so_aktif(p) -> bool:
+        # SO aktif = status apa pun kecuali DIBATALKAN (DRAFT/DIPROSES/SELESAI
+        # semua dianggap "memakai" penawaran — relationship sudah ter-load
+        # via selectinload di service).
+        return any(
+            getattr(so.status, "value", so.status) != "DIBATALKAN"
+            for so in (p.sales_orders or [])
+        )
+
     return [
         {
             "id": p.id,
@@ -1353,8 +1409,8 @@ def get_penawaran_untuk_so(
             "jumlah_item": len(p.details or []),
         }
         for p in penawaran_service.get_penawaran_untuk_so(db, search=search, limit=limit)
-        # === Update #047 — belum terpakai ATAU masih ada sisa nilai ===
-        if (p.digunakan_count or 0) == 0 or (p.sisa_penawaran or 0) > 0
+        # === Update #077 — hanya penawaran yang BELUM dipakai SO aktif ===
+        if not _punya_so_aktif(p)
     ]
 
 

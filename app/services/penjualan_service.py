@@ -254,8 +254,13 @@ def create_sales_order(
                 raise ValueError(
                     f"Baris {i}: pilih barang dari master ATAU isi nama item bebas"
                 )
+            # === Update #077 — baris barang master boleh membawa OVERRIDE
+            # NAMA (item_nama): nama item di SO bisa berbeda dari nama master
+            # barang demi mengikuti penamaan di PO pelanggan (nama di SO/DO/
+            # invoice mengikuti override; barang tetap ter-link untuk stok).
+            # Tanpa override → None (tampil nama master, perilaku lama). ===
             if has_barang:
-                d["item_nama"] = None
+                d["item_nama"] = item_nama or None
                 d["item_satuan"] = None
             else:
                 d["item_nama"] = item_nama
@@ -839,6 +844,25 @@ def terima_pembayaran_termin(
     return penerimaan, termin
 
 
+def _assert_so_details_replaceable(db: Session, db_obj: SalesOrder) -> None:
+    """=== Update #077 — detail SO hanya boleh diganti bila belum ada
+    dokumen lanjutan (pengiriman barang) yang menaut barisnya.
+
+    Mirror _assert_po_details_replaceable (pembelian #002 — tanpa dekorator
+    transaksi, murni baca/validasi). Invoice tidak perlu dicek di sini:
+    update_sales_order sudah menolak SO yang punya invoice (guard #042)
+    sebelum sampai ke penggantian detail. ==="""
+    detail_ids = [d.id for d in db_obj.details]
+    if not detail_ids:
+        return
+    if (
+        db.query(PengirimanBarangDetail.id)
+        .filter(PengirimanBarangDetail.sales_order_detail_id.in_(detail_ids))
+        .first()
+    ):
+        raise ValueError("Detail tidak bisa diubah — sudah ada Pengiriman Barang (DO) yang menaut baris SO ini")
+
+
 @atomic_accounting_write
 def update_sales_order(
     db: Session,
@@ -851,14 +875,26 @@ def update_sales_order(
     diskon_global: Optional[Decimal] = None,
     keterangan: Optional[str] = None,
     auto_post_jurnal: Optional[bool] = None,
+    # === Update #077 — dukung REPLACE DETAIL (mirror update_purchase_order):
+    # sebelumnya PUT /sales-order header-only sehingga perubahan baris di form
+    # edit (mis. mengoreksi NAMA ITEM hasil tarikan penawaran) diabaikan
+    # diam-diam oleh server. FE (order-document-form) sejak awal mengirim
+    # payload.details saat baris berubah — kini benar-benar diproses. ===
+    details: Optional[list] = None,
 ) -> SalesOrder:
-    """Update data sales order (hanya field header, tidak re-calculate detail).
+    """Update data sales order (header + opsional replace detail).
 
     Update ASAHI (revisi SO): ekspedisi/penjual dihapus; customer_code tidak
     dapat diubah — bagian dari nomor dokumen (immutable setelah create).
 
     Update #042 — PPN dihapus dari SO (param ppn dihapus; kolom model di-drop);
     SO TERKUNCI setelah ada invoice (guard bawah).
+
+    === Update #077 — ``details`` (jika dikirim) mengganti seluruh baris
+    barang (validasi sama dengan create: barang master ATAU item bebas;
+    override nama item baris master ikut tersimpan). Hanya boleh bila belum
+    ada DO/invoice yang menaut barisnya; total dihitung ulang setelah
+    replace (pola update_purchase_order). ===
     """
     require_unposted(db_obj)
     if db_obj.status in (StatusPenjualan.SELESAI, StatusPenjualan.DIBATALKAN):
@@ -891,9 +927,48 @@ def update_sales_order(
     if auto_post_jurnal is not None:
         db_obj.auto_post_jurnal = auto_post_jurnal
 
+    # === Update #077 — replace detail (mirror create + update_purchase_order) ===
+    if details is not None:
+        _assert_so_details_replaceable(db, db_obj)
+        for i, d in enumerate(details, start=1):
+            has_barang = d.get("barang_id") is not None
+            item_nama = (d.get("item_nama") or "").strip()
+            if not has_barang and not item_nama:
+                raise ValueError(
+                    f"Baris {i}: pilih barang dari master ATAU isi nama item bebas"
+                )
+            # Override nama pada baris master ikut tersimpan (#077).
+            if has_barang:
+                d["item_nama"] = item_nama or None
+                d["item_satuan"] = None
+            else:
+                d["item_nama"] = item_nama
+                d["item_satuan"] = (d.get("item_satuan") or "").strip() or None
+            harga = safe_decimal(d.get("harga"))
+            qty = safe_int(d.get("qty"))
+            diskon = safe_decimal(d.get("diskon"))
+            d["sub_total"] = harga * qty * (Decimal("1") - diskon / Decimal("100"))
+        db_obj.details.clear()
+        db.flush()
+        for d in details:
+            db_obj.details.append(
+                SalesOrderDetail(
+                    barang_id=d.get("barang_id"),
+                    item_nama=d.get("item_nama"),
+                    item_satuan=d.get("item_satuan"),
+                    harga=Decimal(str(d["harga"])),
+                    qty=int(d["qty"]),
+                    diskon=safe_decimal(d.get("diskon")),
+                    sub_total=Decimal(str(d.get("sub_total", 0))),
+                    satuan_id=d.get("satuan_id"),
+                )
+            )
+        db.flush()
+
     # Fix diskon global: hitung ulang total bila diskon_global diubah —
     # sebelumnya total lama (stale) tetap tersimpan meski persen berubah.
-    if diskon_global is not None:
+    # Update #077: total juga dihitung ulang setelah replace detail.
+    if details is not None or diskon_global is not None:
         from app.services.document_totals import refresh_totals
         refresh_totals(db_obj)
 
@@ -1237,8 +1312,10 @@ def create_sales_invoice(
                     f"Baris invoice {i}: pilih barang dari master ATAU isi nama "
                     "item bebas (jasa/custom)"
                 )
+            # === Update #077 — override nama pada baris master ikut tersimpan
+            # (mirror create_sales_order; nama mengikuti SO sumber). ===
             if has_barang:
-                d["item_nama"] = None
+                d["item_nama"] = item_nama or None
                 d["item_satuan"] = None
             else:
                 d["item_nama"] = item_nama
@@ -1556,7 +1633,9 @@ def update_sales_invoice(
                     f"Baris invoice {i}: pilih barang dari master ATAU isi nama "
                     "item bebas (jasa/custom)"
                 )
-            d["item_nama"] = item_nama if not has_barang else None
+            # === Update #077 — override nama pada baris master ikut tersimpan
+            # (mirror create; nama mengikuti SO/DO sumber). ===
+            d["item_nama"] = item_nama or None
             d["item_satuan"] = (d.get("item_satuan") or "").strip() or None if not has_barang else None
         db_obj.details.clear()
         db.flush()
@@ -1957,8 +2036,11 @@ def create_pengiriman(
                 raise ValueError(
                     f"Baris {i}: pilih barang dari master ATAU isi nama item bebas"
                 )
+            # === Update #077 — override nama pada baris master ikut tersimpan
+            # (mirror create_sales_order): baris DO mengikuti nama pada line SO
+            # sumber — surat jalan & invoice menampilkan nama yang sama. ===
             if has_barang:
-                d["item_nama"] = None
+                d["item_nama"] = item_nama or None
                 d["item_satuan"] = None
             else:
                 d["item_nama"] = item_nama
