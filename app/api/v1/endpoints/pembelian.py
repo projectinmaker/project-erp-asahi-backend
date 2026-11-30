@@ -497,6 +497,163 @@ def get_purchase_order_tersedia(
     ]
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# === Update #080 — helper export Pesanan Pembelian (dipakai Excel + PDF). ===
+# Query + row-builder bersama supaya output Excel dan PDF identik:
+# satu baris per ITEM PO, kolom mengikuti contoh legacy user (lihat
+# docstring endpoint /purchase-order/export).
+# ═══════════════════════════════════════════════════════════════════════════
+def _po_export_query(db: Session, search: Optional[str], status_filter: Optional[str],
+                     supplier_id: Optional[UUID], tanggal_from: Optional[date], tanggal_to: Optional[date]):
+    from sqlalchemy.orm import joinedload
+
+    q = db.query(PurchaseOrder).options(
+        joinedload(PurchaseOrder.supplier),
+        joinedload(PurchaseOrder.details).joinedload(PurchaseOrderDetail.barang),
+        # Eager-load SO per baris (kolom KETERANGAN — #002) — hindari N+1.
+        joinedload(PurchaseOrder.details).joinedload(PurchaseOrderDetail.sales_order),
+    )
+    if search:
+        pattern = f"%{search}%"
+        q = q.filter(
+            PurchaseOrder.no_pesanan.ilike(pattern)
+            | PurchaseOrder.keterangan.ilike(pattern)
+        )
+    if status_filter:
+        try:
+            status_enum = StatusPenjualan(status_filter.upper())
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Status tidak valid: {status_filter}")
+        q = q.filter(PurchaseOrder.status == status_enum)
+    if supplier_id:
+        q = q.filter(PurchaseOrder.supplier_id == supplier_id)
+    if tanggal_from:
+        q = q.filter(PurchaseOrder.tanggal >= tanggal_from)
+    if tanggal_to:
+        q = q.filter(PurchaseOrder.tanggal <= tanggal_to)
+    # Kap keamanan export (2000 PO ≈ puluhan ribu baris item).
+    return q.order_by(PurchaseOrder.created_at.desc()).limit(2000)
+
+
+def _po_export_row(po: PurchaseOrder, line: PurchaseOrderDetail) -> dict:
+    """Satu baris flat export: header PO diulang per item (mirror ROP #076).
+
+    KETERANGAN = nomor SO yang di-track BARIS PO (sales_order_id #002);
+    fallback keterangan header PO (contoh legacy user: "ASET", "P2").
+    DESKRIPSI BARANG = nama barang master; item bebas (#076) → item_nama.
+    """
+    from app.services.reporting_ledger import local_datetime
+
+    def _tgl(value):
+        if not value:
+            return None
+        return local_datetime(value).strftime("%d-%b-%y")
+
+    so = line.sales_order
+    return {
+        "noPesanan": po.no_pesanan,
+        "tglPesan": _tgl(po.tanggal),
+        "tglPermintaan": _tgl(po.tanggal_kirim),
+        "namaPemasok": (po.supplier.nama if po.supplier else None) or po.supplier_name_snapshot or "",
+        "keterangan": (so.no_pesanan if so else None) or (po.keterangan or ""),
+        "deskripsiBarang": line.item_nama or (line.barang.nama if line.barang else None) or "",
+        # Qty PO Integer di model — dikirim sebagai int (contoh user: "12").
+        "qtyDipesan": int(line.qty or 0),
+    }
+
+
+@router.get("/purchase-order/export-rows")
+def export_purchase_order_rows(
+    search: Optional[str] = Query(None, description="Cari berdasarkan no pesanan, keterangan (paritas filter daftar)"),
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter status (DRAFT/DIPROSES/SELESAI/DIBATALKAN)"),
+    supplier_id: Optional[UUID] = Query(None, description="Filter supplier"),
+    tanggal_from: Optional[date] = Query(None, description="Filter tanggal mulai"),
+    tanggal_to: Optional[date] = Query(None, description="Filter tanggal sampai"),
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """=== Update #080 — baris export Pesanan Pembelian (JSON untuk PDF FE). ===
+
+    Sumber data export PDF "Daftar Pesanan Pembelian" di frontend (PDF
+    dirender FE via jsPDF — backend tidak punya lib PDF). Bentuk data SAMA
+    persis dengan endpoint Excel /purchase-order/export (satu baris per
+    item PO, kolom mengikuti contoh legacy user): noPesanan, tglPesan,
+    tglPermintaan, namaPemasok, keterangan (nomor SO baris — #002; baris
+    tanpa SO → keterangan header PO), deskripsiBarang (item bebas #076
+    fallback item_nama), qtyDipesan. Kap 2000 PO per export (paritas Excel).
+    """
+    pos = _po_export_query(db, search, status_filter, supplier_id, tanggal_from, tanggal_to).all()
+    return [_po_export_row(po, line) for po in pos for line in po.details]
+
+
+@router.get("/purchase-order/export")
+def export_purchase_order(
+    search: Optional[str] = Query(None, description="Cari berdasarkan no pesanan, keterangan (paritas filter daftar)"),
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter status (DRAFT/DIPROSES/SELESAI/DIBATALKAN)"),
+    supplier_id: Optional[UUID] = Query(None, description="Filter supplier"),
+    tanggal_from: Optional[date] = Query(None, description="Filter tanggal mulai"),
+    tanggal_to: Optional[date] = Query(None, description="Filter tanggal sampai"),
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """=== Update #080 — export daftar Pesanan Pembelian ke Excel. ===
+
+    Permintaan user: "tambah fitur export di pesanan Pembelian, dan
+    outputnya lengkap dari kolom No Pesanan, Tanggal, Supplier, setelah
+    kolom ini uraikan itemnya apa saja, kolom keterangan tarik dari SO
+    yang mana" (contoh output legacy disertakan user).
+
+    Satu baris = satu ITEM PO (flat, mirror pola export ROP #076):
+        NO PESANAN | TGL PESAN | TGL PERMINTAAN | NAMA PEMASOK |
+        KETERANGAN | DESKRIPSI BARANG | QTY DIPESAN
+    - TGL PESAN / TGL PERMINTAAN = tanggal PO / tanggal kirim (format
+      "30-Nov-26" mengikuti contoh user; waktu lokal Jakarta).
+    - KETERANGAN per baris = nomor SO yang di-track baris PO (relasi
+      per-baris sales_order_id, Update ASAHI #002 — "kolom keterangan
+      tarik dari SO yang mana"); baris tanpa SO → keterangan header PO.
+    - DESKRIPSI BARANG = nama barang master; baris item bebas (#076)
+      memakai snapshot item_nama.
+    - QTY DIPESAN = qty dipesan per baris (tanpa harga/total — sama
+      seperti contoh user).
+    Filter mengikuti halaman daftar (search/status/supplier/rentang
+    tanggal) supaya hasil export = apa yang sedang dilihat user.
+    Kap 2000 PO per export.
+    """
+    from app.services.excel_service import workbook_from_rows, workbook_to_stream
+    from fastapi.responses import StreamingResponse
+
+    pos = _po_export_query(db, search, status_filter, supplier_id, tanggal_from, tanggal_to).all()
+    row_dicts = [_po_export_row(po, line) for po in pos for line in po.details]
+    data_rows = [
+        [
+            r["noPesanan"],
+            r["tglPesan"],
+            r["tglPermintaan"],
+            r["namaPemasok"],
+            r["keterangan"],
+            r["deskripsiBarang"],
+            r["qtyDipesan"],
+        ]
+        for r in row_dicts
+    ]
+    wb = workbook_from_rows(
+        [
+            "NO PESANAN", "TGL PESAN", "TGL PERMINTAAN", "NAMA PEMASOK",
+            "KETERANGAN", "DESKRIPSI BARANG", "QTY DIPESAN",
+        ],
+        data_rows,
+        sheet="Pesanan Pembelian",
+        number_columns={6},
+    )
+    from datetime import datetime as _dt
+    stamp = _dt.now().strftime("%Y%m%d-%H%M")
+    return StreamingResponse(
+        workbook_to_stream(wb),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="pesanan-pembelian-{stamp}.xlsx"'},
+    )
+
+
 @router.get("/purchase-order/{po_id}", response_model=PurchaseOrderResponse)
 def get_purchase_order_detail(
     po_id: UUID,

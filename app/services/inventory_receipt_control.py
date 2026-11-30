@@ -104,7 +104,16 @@ def validate_execution(db, receipt, grni):
         raise ValueError('Supplier purchase order harus sama dengan penerimaan')
 
     # === Validasi satuan ===
-    if any(line.satuan_id != line.barang.satuan_id for line in receipt.details):
+    # === Update #080 — bugfix penerimaan atas PO tanpa ROP / item bebas:
+    # baris dengan barang NULL (#076 — item bebas di luar master barang)
+    # TIDAK divalidasi satuannya — satuan baris bebas adalah teks snapshot
+    # (item_satuan), tidak ada master untuk dibandingkan. Sebelumnya
+    # `line.barang.satuan_id` meledak AttributeError NoneType (500) saat
+    # penerimaan difinalisasi atas PO yang barisnya tanpa barang master. ===
+    if any(
+        line.barang is not None and line.satuan_id != line.barang.satuan_id
+        for line in receipt.details
+    ):
         raise ValueError('Satuan penerimaan harus sama dengan satuan master barang; konversi satuan belum didukung')
 
     # === Validasi qty > 0 (Phase C) ===
@@ -515,12 +524,15 @@ def clearing_entries(db, inv, basis):
     rows = [r for r in db.query(PenerimaanBarang).filter_by(purchase_invoice_id=inv.id).all()
             if getattr(r.status, 'value', r.status) != 'DIBATALKAN']
     if not rows and not _has_other_eligible_receipts(db, inv):
-        # Tidak ada receipt terkait sama sekali
-        if grni_account_id:
-            raise ValueError(
-                'GRNI aktif: hubungkan dan selesaikan penerimaan sebelum posting invoice '
-                '(atau hubungkan invoice ke penerimaan via purchase_invoice_id)'
-            )
+        # === Update #080 — invoice langsung dari PO TANPA penerimaan kini
+        # DIIZINKAN (permintaan user: "pembuatan PO langsung membuat Invoice
+        # jangan tertahan oleh Penerimaan dulu"). Sejak #069 (model periodik)
+        # penerimaan baru tidak lagi mem-post jurnal GL; clearing match hanya
+        # relevan bagi penerimaan LEGACY — sehingga invoice tanpa receipt
+        # cukup diposting direct D Pembelian (HPP) / K Utang (legacy path di
+        # caller post_purchase_invoice). Penerimaan yang datang BELAKANGAN
+        # tetap bisa di-link ke invoice ini (validate_link #051 mengizinkan
+        # invoice yang sudah diposting) dan tetap menggerakkan stok. ===
         return None
 
     # Jalankan partial three-way match
