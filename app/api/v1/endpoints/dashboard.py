@@ -9,6 +9,7 @@ from app.schemas.dashboard import DashboardSummaryResponse
 from app.services import laporan_service
 from app.services import dashboard_service
 from app.services.access_service import effective_permissions
+from app.services.reporting_ledger import day_start, day_end, month_bounds
 
 router = APIRouter()
 
@@ -44,6 +45,22 @@ SECTION_PERMISSIONS = {
 @router.get("/summary", response_model=DashboardSummaryResponse)
 def get_dashboard_summary(
     tanggal: str = Query(..., description="Tanggal referensi (YYYY-MM-DD). Bulan & tahun diambil dari sini."),
+    dari: str | None = Query(
+        None,
+        description=(
+            "=== Update #078 — awal rentang periode dashboard (YYYY-MM-DD). "
+            "Harus diisi bersama `sampai`. Bila keduanya ada, widget periode "
+            "(laba/rugi, cashflow, beban biaya, margin) mengikuti rentang ini "
+            "— bukan lagi bulan kalender `tanggal`; widget as-of (invoice jatuh "
+            "tempo, aktivitas terbaru, KPI neraca, nilai persediaan) dan tren "
+            "penjualan berpatokan ke akhir rentang. Tanpa `dari`/`sampai`, "
+            "perilaku lama (bulan kalender `tanggal`) tetap dipakai. ==="
+        ),
+    ),
+    sampai: str | None = Query(
+        None,
+        description="=== Update #078 — akhir rentang periode dashboard (YYYY-MM-DD). ===",
+    ),
     db: Session = Depends(get_current_db),
     current_user: Pengguna = Depends(get_current_user),
 ):
@@ -80,6 +97,39 @@ def get_dashboard_summary(
     bulan = dt.month
     tahun = dt.year
 
+    # ══════════════════════════════════════════════════════════════════
+    # === Update #078 — FILTER RENTANG TANGGAL (dari–sampai) ===
+    # Masalah: seluruh widget dashboard sebelumnya dipatok ke bulan kalender
+    # tanggal referensi (month_bounds), sehingga transaksi yang berada di
+    # tanggal/bulan lain TIDAK pernah terbaca — pendapatan laba/rugi,
+    # penerimaan cashflow, dan beban tampil 0 meski transaksi ada.
+    # Solusi: endpoint menerima rentang eksplisit `dari`–`sampai` (pola yang
+    # sama dengan laporan /laporan/laba-rugi) — dipakai widget periode;
+    # widget as-of memakai akhir rentang sebagai titik potong. Frontend juga
+    # menambah preset cepat: bulan ini / 7 / 30 / 90 hari terakhir.
+    # Kompatibilitas: tanpa `dari`/`sampai` → month_bounds(bulan, tahun)
+    # seperti sebelumnya (konsumen lama tidak berubah).
+    # ══════════════════════════════════════════════════════════════════
+    try:
+        if dari or sampai:
+            if not (dari and sampai):
+                raise ValueError('Parameter dari dan sampai harus diisi bersama')
+            start = day_start(datetime.strptime(dari, "%Y-%m-%d"))
+            end = day_end(datetime.strptime(sampai, "%Y-%m-%d"))
+            if start > end:
+                raise ValueError('Tanggal dari tidak boleh setelah sampai')
+        else:
+            start, end = month_bounds(tahun, bulan)
+    except ValueError as exc:
+        detail = str(exc) if str(exc) else "Format tanggal harus YYYY-MM-DD"
+        raise HTTPException(status_code=400, detail=detail) from exc
+
+    # Titik potong widget as-of: akhir rentang bila filter diaktifkan (data
+    # sampai hari terakhir periode terpilih), atau tanggal referensi seperti
+    # perilaku lama. Tren penjualan berjarak pada bulan akhir rentang.
+    as_of = end if (dari and sampai) else dt
+    tren_bulan, tren_tahun = as_of.month, as_of.year
+
     # ── Permission user (RBAC v2) → tentukan section yang dihitung ──────
     perms, is_super = effective_permissions(db, current_user)
 
@@ -93,26 +143,29 @@ def get_dashboard_summary(
 
     # Keuangan — reports.financial.view
     if allowed('laba_rugi'):
-        payload['laba_rugi'] = laporan_service.get_dashboard_laba_rugi(db, bulan, tahun)
-        payload['beban_biaya'] = laporan_service.get_dashboard_beban_biaya(db, bulan, tahun)
+        # === Update #078 — rentang dari–sampai (dulu bulan/tahun) ===
+        payload['laba_rugi'] = laporan_service.get_dashboard_laba_rugi(db, start, end)
+        payload['beban_biaya'] = laporan_service.get_dashboard_beban_biaya(db, start, end)
         # Phase I — KPI neraca & margin (sumber data laporan keuangan)
-        payload['balance_sheet_kpi'] = dashboard_service.get_balance_sheet_kpi_widget(db, dt)
-        payload['margin'] = dashboard_service.get_margin_widget(db, bulan, tahun)
+        payload['balance_sheet_kpi'] = dashboard_service.get_balance_sheet_kpi_widget(db, as_of)
+        payload['margin'] = dashboard_service.get_margin_widget(db, start, end)
 
     # Kas & Bank — reports.cashbank.view
     if allowed('cashflow'):
-        payload['cashflow'] = laporan_service.get_dashboard_cashflow(db, bulan, tahun)
+        # === Update #078 — rentang dari–sampai (dulu bulan/tahun) ===
+        payload['cashflow'] = laporan_service.get_dashboard_cashflow(db, start, end)
 
     # Penjualan — sales.sales_invoice.view
     if allowed('tren_penjualan'):
-        payload['tren_penjualan'] = laporan_service.get_dashboard_tren_penjualan(db, bulan, tahun)
+        # === Update #078 — anchor tren mengikuti bulan akhir rentang ===
+        payload['tren_penjualan'] = laporan_service.get_dashboard_tren_penjualan(db, tren_bulan, tren_tahun)
         # P0-03 (Re-Audit §7): widget hanya menampilkan invoice overdue
         # (jatuh_tempo < as_of).
-        payload['faktur_jatuh_tempo'] = laporan_service.get_dashboard_faktur_jatuh_tempo(db, dt, overdue_only=True)
+        payload['faktur_jatuh_tempo'] = laporan_service.get_dashboard_faktur_jatuh_tempo(db, as_of, overdue_only=True)
 
     # Persediaan — inventory.stock.view
     if allowed('inventory_value'):
-        payload['inventory_value'] = dashboard_service.get_inventory_value_widget(db, dt)
+        payload['inventory_value'] = dashboard_service.get_inventory_value_widget(db, as_of)
         payload['low_stock'] = dashboard_service.get_low_stock_widget(db, limit=10)
 
     # Kesehatan akuntansi — reports.reconciliation_report.view
@@ -128,6 +181,6 @@ def get_dashboard_summary(
         payload['pembelian'] = dashboard_service.get_purchase_widget(db)
 
     # Aktivitas terbaru — semua role
-    payload['aktivitas_terbaru'] = laporan_service.get_dashboard_aktivitas_terbaru(db, dt)
+    payload['aktivitas_terbaru'] = laporan_service.get_dashboard_aktivitas_terbaru(db, as_of)
 
     return DashboardSummaryResponse(**payload)

@@ -204,14 +204,25 @@ def get_rekap_kas_bank(db, date_from, date_to):
     return {'periode': gl.period(date_from, date_to), 'akun': items}
 
 
-def get_dashboard_laba_rugi(db, bulan, tahun):
-    report = get_laba_rugi(db, *gl.month_bounds(tahun, bulan))
+def get_dashboard_laba_rugi(db, date_from, date_to):
+    # === Update #078 — rentang bebas (dari–sampai) ===
+    # Sebelumnya widget dashboard laba/rugi HARUS mengikuti bulan kalender
+    # dari tanggal referensi (month_bounds), sehingga transaksi di tanggal /
+    # bulan lain tidak pernah terbaca (pendapatan tampil 0). Kini menerima
+    # rentang eksplisit dari endpoint /dashboard/summary (param `dari` &
+    # `sampai`); endpoint tetap memakai month_bounds bila rentang tidak
+    # dikirim, jadi perilaku lama terjaga.
+    report = get_laba_rugi(db, date_from, date_to)
     return {name: report['total_'+name] for name in ('pendapatan', 'hpp', 'beban')} | {
         name: report[name] for name in ('laba_kotor', 'laba_bersih')}
 
 
-def get_dashboard_cashflow(db, bulan, tahun):
-    start, end = gl.month_bounds(tahun, bulan)
+def get_dashboard_cashflow(db, date_from, date_to):
+    # === Update #078 — rentang bebas (dari–sampai) — dulu month_bounds(bulan)
+    # sehingga penerimaan bulan lain tampil 0. `date_from`/`date_to` kini
+    # datang langsung dari filter dashboard; saldo_awal dibaca SEBELUM
+    # date_from dan saldo_akhir per akhir date_to. ===
+    start, end = date_from, date_to
     journals, ids = cashflow.cash_journals(db, start, end)
 
     def _net_kas(j):
@@ -232,7 +243,7 @@ def get_dashboard_cashflow(db, bulan, tahun):
             gl.Journal.id.in_(_rev_of),
             gl.Journal.ref_module == RefModule.SALDO_AWAL,
         ).all()}
-        # tambahkan ID jurnal PEMBALIK (yang ada di bulan ini), bukan id aslinya
+        # tambahkan ID jurnal PEMBALIK (yang ada di rentang ini), bukan id aslinya
         sa_ids |= {j.id for j in journals if j.reversal_of_id in _asli_sa}
     kas, input_sa = [], []
     for j in journals:
@@ -244,10 +255,11 @@ def get_dashboard_cashflow(db, bulan, tahun):
             'saldo_akhir': cashflow.cash_balance(db, ids, end=end)}
 
 
-def get_dashboard_beban_biaya(db, bulan, tahun):
+def get_dashboard_beban_biaya(db, date_from, date_to):
     # M-02: samakan klasifikasi dengan get_laba_rugi — overhead pabrik (52xxxx,
     # header HPP) dipresentasikan sebagai beban operasional di widget ini juga.
-    bounds = gl.month_bounds(tahun, bulan)
+    # === Update #078 — rentang bebas (dari–sampai), dulu month_bounds(bulan). ===
+    bounds = (date_from, date_to)
     rows = _saldo_per_akun_list(db, gl.HeaderCOA.BEBAN, *bounds)
     rows += [r for r in _saldo_per_akun_list(db, gl.HeaderCOA.HPP, *bounds)
              if r['kode_akun'].startswith('52')]

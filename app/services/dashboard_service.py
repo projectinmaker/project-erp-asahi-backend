@@ -24,6 +24,15 @@ from app.models.master.barang import Barang
 from app.models.master.gudang import Gudang
 
 
+def _iso_day(value):
+    """=== Update #078 — tanggal lokal (Asia/Jakarta) format ISO YYYY-MM-DD
+    untuk field `periode` widget margin (dari–sampai). Menerima date maupun
+    datetime (naive/aware) — konversi lewat reporting_ledger.local_datetime
+    supaya konsisten dengan laporan keuangan. ==="""
+    from app.services.reporting_ledger import local_datetime
+    return local_datetime(value).date().isoformat()
+
+
 # ==========================================
 # 1. Inventory Value Widget (Roadmap §27: "Inventory Value dari backend SUM StockBalance.nilai")
 # ==========================================
@@ -319,18 +328,21 @@ def get_balance_sheet_kpi_widget(
 
 def get_margin_widget(
     db: Session,
-    bulan: int,
-    tahun: int,
+    date_from,
+    date_to,
 ) -> Dict:
     """Gross Margin % dan Net Margin % untuk dashboard (Catatan §3 item 9).
 
     Source: dari get_laba_rugi (GL-based, bukan invoice).
+
+    === Update #078 — rentang bebas (dari–sampai): dulu (bulan, tahun) via
+    month_bounds sehingga margin periode lain selalu 0; kini mengikuti
+    rentang filter dashboard (param `dari` & `sampai`). Perilaku lama tetap
+    terjaga — endpoint memberi month_bounds saat rentang tidak dikirim. ===
     """
     try:
         from app.services.laporan_service import get_laba_rugi
-        from app.services.reporting_ledger import month_bounds
 
-        date_from, date_to = month_bounds(tahun, bulan)
         lr = get_laba_rugi(db, date_from, date_to)
 
         total_pendapatan = Decimal(str(lr.get('total_pendapatan', 0)))
@@ -359,7 +371,11 @@ def get_margin_widget(
             "laba_bersih": str(laba_bersih),
             "gross_margin_pct": str(gross_margin_pct),
             "net_margin_pct": str(net_margin_pct),
-            "periode": {"bulan": bulan, "tahun": tahun},
+            # === Update #078 — periode rentang dari–sampai (dulu bulan/tahun) ===
+            "periode": {
+                "dari": _iso_day(date_from),
+                "sampai": _iso_day(date_to),
+            },
         }
     except Exception as e:
         logger.error(f"Error getting margin widget: {e}")
@@ -371,7 +387,10 @@ def get_margin_widget(
             "laba_bersih": "0",
             "gross_margin_pct": "0",
             "net_margin_pct": "0",
-            "periode": {"bulan": bulan, "tahun": tahun},
+            "periode": {
+                "dari": _iso_day(date_from),
+                "sampai": _iso_day(date_to),
+            },
             "error": str(e),
         }
 
