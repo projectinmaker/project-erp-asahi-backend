@@ -88,15 +88,32 @@ class LabaRugiResponse(BaseSchema):
 
 
 # --- Neraca ---
+class NeracaItem(AkunItem):
+    """=== Update #079 — item neraca ber-rentang (dari–sampai). ===
+
+    `total` = posisi akhir (legacy, kompatibel dengan mode posisi tunggal);
+    `total_awal` = posisi sebelum tanggal dari; `total_akhir` = posisi
+    s.d. tanggal sampai. Mode lama (tanggal tunggal) hanya mengisi `total`
+    (awal/akhir default 0)."""
+    total_awal: Decimal = Decimal("0")
+    total_akhir: Decimal = Decimal("0")
+
+
 class NeracaResponse(BaseSchema):
     selisih: Decimal = Decimal("0")
     tanggal: str
-    aset: List[AkunItem] = []
-    kewajiban: List[AkunItem] = []
-    ekuitas: List[AkunItem] = []
+    # === Update #079 — mode rentang dari–sampai: posisi awal vs akhir. ===
+    periode: Optional[Periode] = None
+    aset: List[NeracaItem] = []
+    kewajiban: List[NeracaItem] = []
+    ekuitas: List[NeracaItem] = []
     total_aset: Decimal = Decimal("0")
     total_kewajiban: Decimal = Decimal("0")
     total_ekuitas: Decimal = Decimal("0")
+    total_aset_awal: Decimal = Decimal("0")
+    total_kewajiban_awal: Decimal = Decimal("0")
+    total_ekuitas_awal: Decimal = Decimal("0")
+    selisih_awal: Decimal = Decimal("0")
 
 
 # --- Arus Kas ---

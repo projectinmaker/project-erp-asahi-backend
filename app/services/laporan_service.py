@@ -106,6 +106,58 @@ def get_neraca(db, tanggal):
             'selisih': totals['total_aset']-totals['total_kewajiban']-totals['total_ekuitas']}
 
 
+def get_neraca_periode(db, date_from, date_to):
+    """=== Update #079 — Neraca ber-rentang (dari–sampai). ===
+
+    Permintaan user: laporan neraca punya filter dari tanggal sampai tanggal
+    (pola /laporan/laba-rugi). Neraca adalah laporan POSISI, maka rentang
+    disajikan sebagai dua posisi berdampingan:
+      - total_awal  : posisi sebelum `date_from` (saldo s.d. hari sebelum dari)
+      - total_akhir : posisi s.d. akhir `date_to`
+    Baris akun ditampilkan bila salah satu posisi non-nol (akun yang habis
+    terlunasi di periode tetap terlihat). Key `total` (legacy) = posisi
+    akhir, kompatibel dengan konsumen lama (mis. export bulanan yang membaca
+    it["total"]). Pemanggil lama get_neraca(db, tanggal) TIDAK berubah.
+    """
+    before = gl.totals(db, before=date_from)
+    after = gl.totals(db, end=date_to)
+    groups = {}
+    for name, header in (('aset', gl.HeaderCOA.AKTIVA),
+                         ('kewajiban', gl.HeaderCOA.KEWAJIBAN),
+                         ('ekuitas', gl.HeaderCOA.MODAL)):
+        sign = 1 if header in (gl.HeaderCOA.AKTIVA, gl.HeaderCOA.HPP, gl.HeaderCOA.BEBAN) else -1
+        merged: dict = {}
+        # Union akun yang bersaldo di posisi awal ATAU akhir (urut kode).
+        for rows, tag in ((before, 'awal'), (after, 'akhir')):
+            for r in rows.values():
+                account = r['account']
+                if account.header != header:
+                    continue
+                value = sign * gl.net(r)
+                if not value:
+                    continue
+                entry = merged.setdefault(account.id, {'kode_akun': account.kode, 'nama_akun': account.nama,
+                                                       'total': gl.ZERO, 'total_awal': gl.ZERO, 'total_akhir': gl.ZERO})
+                entry['total_' + tag] = value
+        items = sorted(merged.values(), key=lambda it: it['kode_akun'])
+        if name == 'ekuitas':
+            laba_awal, laba_akhir = gl.profit(before), gl.profit(after)
+            if laba_awal or laba_akhir:
+                items.append({'kode_akun': 'LABA_BELUM_DITUTUP', 'nama_akun': 'Laba/rugi belum ditutup',
+                              'total': laba_akhir, 'total_awal': laba_awal, 'total_akhir': laba_akhir})
+        for it in items:
+            it['total'] = it['total_akhir']
+        groups[name] = items
+    totals = {}
+    for name, items in groups.items():
+        totals['total_' + name] = sum((r['total_akhir'] for r in items), gl.ZERO)
+        totals['total_' + name + '_awal'] = sum((r['total_awal'] for r in items), gl.ZERO)
+    return {'periode': gl.period(date_from, date_to),
+            'tanggal': gl.local_datetime(date_to).date().isoformat(), **groups, **totals,
+            'selisih': totals['total_aset'] - totals['total_kewajiban'] - totals['total_ekuitas'],
+            'selisih_awal': totals['total_aset_awal'] - totals['total_kewajiban_awal'] - totals['total_ekuitas_awal']}
+
+
 def get_perubahan_modal(db, date_from, date_to):
     before = gl.totals(db, before=date_from)
     after = gl.totals(db, end=date_to)

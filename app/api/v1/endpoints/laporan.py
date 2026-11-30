@@ -1,4 +1,4 @@
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from decimal import Decimal
 from typing import Optional
 import calendar
@@ -480,11 +480,49 @@ def export_laba_rugi(
 
 @router.get("/neraca", response_model=NeracaResponse)
 def get_neraca(
-    tanggal: str = Query(..., description="Tanggal posisi neraca (YYYY-MM-DD)"),
+    dari: str | None = Query(
+        None,
+        description=(
+            "=== Update #079 — awal rentang periode neraca (YYYY-MM-DD). "
+            "Harus diisi bersama `sampai`. Bila keduanya ada, response "
+            "memuat posisi awal (sebelum `dari`) dan posisi akhir "
+            "(s.d. `sampai`) per akun."
+        ),
+    ),
+    sampai: str | None = Query(
+        None,
+        description="=== Update #079 — akhir rentang/posisi neraca (YYYY-MM-DD). ===",
+    ),
+    tanggal: str | None = Query(
+        None,
+        description="Legacy: tanggal posisi tunggal (YYYY-MM-DD). Diabaikan bila dari+sampai dikirim.",
+    ),
     db: Session = Depends(get_current_db),
     current_user: Pengguna = Depends(get_current_user),
 ):
-    """Laporan Neraca (posisi keuangan)."""
+    """Laporan Neraca (posisi keuangan).
+
+    Update #079 — mode rentang `dari`–`sampai` (pola /laporan/laba-rugi,
+    permintaan user: neraca punya filter dari tanggal sampai tanggal).
+    Karena neraca adalah laporan posisi, rentang disajikan sebagai dua
+    posisi: awal (sebelum tanggal dari) dan akhir (sampai tanggal sampai).
+    Mode lama (`tanggal` posisi tunggal) tetap didukung untuk konsumen lama.
+    """
+    # === Update #079 — mode rentang dari–sampai ===
+    if dari or sampai:
+        if not (dari and sampai):
+            raise HTTPException(status_code=400, detail="Parameter dari dan sampai harus diisi bersama")
+        try:
+            date_from = day_start(datetime.strptime(dari, "%Y-%m-%d"))
+            date_to = day_end(datetime.strptime(sampai, "%Y-%m-%d"))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Format tanggal harus YYYY-MM-DD") from None
+        if date_from > date_to:
+            raise HTTPException(status_code=400, detail="Tanggal dari tidak boleh setelah sampai")
+        return laporan_service.get_neraca_periode(db, date_from, date_to)
+
+    if not tanggal:
+        raise HTTPException(status_code=400, detail="Parameter dari dan sampai (atau tanggal) wajib diisi")
     try:
         dt = day_end(datetime.strptime(tanggal, "%Y-%m-%d"))
     except ValueError:
@@ -496,7 +534,18 @@ def get_neraca(
 # ===== EXPORT EXCEL (Update #024 — gaya workbook ASAHI/Master MAS) =====
 @router.get("/neraca/export")
 def export_neraca(
-    tanggal: str = Query(..., description="Tanggal posisi neraca (YYYY-MM-DD)"),
+    dari: str | None = Query(
+        None,
+        description="=== Update #079 — awal rentang periode neraca (YYYY-MM-DD); isi bersama `sampai`. ===",
+    ),
+    sampai: str | None = Query(
+        None,
+        description="=== Update #079 — akhir rentang/posisi neraca (YYYY-MM-DD). ===",
+    ),
+    tanggal: str | None = Query(
+        None,
+        description="Legacy: tanggal posisi tunggal (YYYY-MM-DD). Diabaikan bila dari+sampai dikirim.",
+    ),
     db: Session = Depends(get_current_db),
     current_user: Pengguna = Depends(get_current_user),
 ):
@@ -508,22 +557,58 @@ def export_neraca(
     blok berdampingan). Angka format akuntansi (nol tampil "-"). Baris
     "Laba/rugi belum ditutup" (jurnal penutup belum diproses) tetap
     ditampilkan sebagai bagian ekuitas.
+
+    Update #079 — mode rentang `dari`–`sampai` (sinkron filter web): kolom
+    posisi = "Awal" (posisi sebelum tanggal dari) + posisi akhir tiap bulan
+    kalender dalam rentang + kolom akhir PERSIS di tanggal `sampai` (sebulan
+    penuh hanya bila sampai = akhir bulan, agar tidak membaca transaksi
+    melewati batas filter). Mode lama (`tanggal` tunggal) tetap memakai
+    evolusi bulanan Januari s.d. bulan tanggal.
     """
-    try:
-        dt = day_end(datetime.strptime(tanggal, "%Y-%m-%d"))
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Format tanggal harus YYYY-MM-DD") from None
+    # === Update #079 — susun kolom posisi (label, tanggal potong kumulatif) ===
+    if dari or sampai:
+        if not (dari and sampai):
+            raise HTTPException(status_code=400, detail="Parameter dari dan sampai harus diisi bersama")
+        try:
+            date_from = _as_date(dari)
+            date_to = _as_date(sampai)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Format tanggal harus YYYY-MM-DD") from None
+        if date_from > date_to:
+            raise HTTPException(status_code=400, detail="Tanggal dari tidak boleh setelah sampai")
+        months = _month_ranges(date_from, date_to, max_months=14)
+        # Kolom: Awal (posisi sehari sebelum `dari`) → akhir bulan untuk bulan
+        # sebelum bulan `sampai` → posisi persis di tanggal `sampai`.
+        columns: list[tuple[str, date]] = [("Awal", date_from - timedelta(days=1))]
+        columns += [(_month_label(m_end), m_end) for _, m_end in months[:-1]]
+        columns.append((f"s.d. {_fmt_date(sampai)}", date_to))
+        period_line = (
+            f"Periode: {_fmt_date(dari)} - {_fmt_date(sampai)} "
+            f"(kolom posisi awal, bulanan, s.d. {_fmt_date(sampai)})"
+        )
+        filename = f"neraca_{dari}_sd_{sampai}.xlsx"
+    elif tanggal:
+        try:
+            target = _as_date(tanggal)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Format tanggal harus YYYY-MM-DD") from None
+        months = []
+        for m in range(1, target.month + 1):
+            last = calendar.monthrange(target.year, m)[1]
+            months.append((date(target.year, m, 1), date(target.year, m, last)))
+        columns = [(_month_label(m_end), m_end) for _, m_end in months]
+        period_line = (
+            f"Posisi per {_fmt_date(tanggal)} "
+            f"(kolom bulanan Januari - {_month_label(months[-1][1], short=False)})"
+        )
+        filename = f"neraca_{tanggal}.xlsx"
+    else:
+        raise HTTPException(status_code=400, detail="Parameter dari dan sampai (atau tanggal) wajib diisi")
 
-    target = dt.date()
-    months = []
-    for m in range(1, target.month + 1):
-        last = calendar.monthrange(target.year, m)[1]
-        months.append((date(target.year, m, 1), date(target.year, m, last)))
+    monthly = [laporan_service.get_neraca(db, day_end(datetime.combine(cut, datetime.min.time())))
+               for _, cut in columns]
 
-    monthly = [laporan_service.get_neraca(db, day_end(datetime.combine(m_end, datetime.min.time())))
-               for _, m_end in months]
-
-    # Universe akun per grup (union semua bulan) — urut kode.
+    # Universe akun per grup (union semua kolom posisi) — urut kode.
     def _union(group):
         acc: dict[str, str] = {}
         for data in monthly:
@@ -561,17 +646,17 @@ def export_neraca(
     rows.append(("total", ["", "Total Kewajiban dan Ekuitas :"]
                 + [_num(data["total_kewajiban"] + data["total_ekuitas"]) for data in monthly]))
 
-    headers = ["Kode Akun", "Nama Akun"] + [_month_label(m_end) for _, m_end in months]
-    n = len(months)
+    headers = ["Kode Akun", "Nama Akun"] + [label for label, _ in columns]
+    n = len(columns)
     wb = excel_service.report_sheet(
         headers=headers, rows=rows, sheet="Neraca",
         company=laporan_service.get_company_name(db),
         title="Neraca",
-        period=f"Posisi per {_fmt_date(tanggal)} (kolom bulanan Januari - {_month_label(months[-1][1], short=False)})",
+        period=period_line,
         decimal_columns=set(range(2, 2 + n)),
         wide_columns={1},
     )
-    return _xlsx_response(wb, f"neraca_{tanggal}.xlsx")
+    return _xlsx_response(wb, filename)
 
 
 @router.get("/arus-kas", response_model=ArusKasResponse)
