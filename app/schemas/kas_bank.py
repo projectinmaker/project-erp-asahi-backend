@@ -151,6 +151,40 @@ class PembayaranKasUpdate(BaseSchema):
     jenis_transaksi: Optional[str] = None
 
 
+# ==========================================
+# === Update #081 — EDIT NOMINAL PEMBAYARAN (rincian + alasan wajib) ===
+# ==========================================
+class PembayaranEditNominalRincian(BaseSchema):
+    """Satu baris rincian hasil edit (akun lawan boleh SAMA berkali-kali —
+    permintaan user #081: "misalkan Biaya Perjalanan Dinas mau tambah lagi
+    Rincian Pembayaran pakai Biaya Perjalanan Dinas lagi seharusnya jadi bisa")."""
+    akun_perkiraan_id: UUID
+    nilai: Decimal = Decimal("0")
+    keterangan: Optional[str] = None
+
+
+class PembayaranEditNominalRequest(BaseSchema):
+    """Payload edit nominal Pembayaran dari kolom Aksi daftar.
+
+    Dokumen SELESAI (posted) otomatis: jurnal lama dibalik → rincian diganti
+    → jurnal baru diposting ulang di tanggal dokumen yang sama. Alasan edit
+    WAJIB diisi (tampil sebagai kolom "Alasan Edit" di daftar Pembayaran).
+    """
+    rincian: List[PembayaranEditNominalRincian] = []
+    alasan: str
+
+    @model_validator(mode="after")
+    def _validasi_edit_nominal(self):
+        if not (self.alasan or "").strip():
+            raise ValueError("Alasan edit wajib diisi")
+        if not self.rincian:
+            raise ValueError("Rincian pembayaran wajib diisi")
+        for r in self.rincian:
+            if r.nilai is None or Decimal(str(r.nilai)) <= 0:
+                raise ValueError("Semua rincian harus bernilai lebih dari 0")
+        return self
+
+
 class PembayaranKasResponse(PembayaranKasBase):
     supplier_id: Optional[UUID] = None
     alokasi: List[AllocationResponse] = []
@@ -172,6 +206,10 @@ class PembayaranKasResponse(PembayaranKasBase):
     jurnal: Optional[JurnalSimpleResponse] = None
     # === Update #02 — jenis transaksi ===
     jenis_transaksi: str = "TRANSAKSI_LAINNYA"
+    # === Update #081 — jejak edit nominal (kolom "Alasan Edit" di daftar) ===
+    alasan_edit: Optional[str] = None
+    edited_at: Optional[datetime] = None
+    edited_by: Optional[PenggunaSimpleResponse] = None
 
 
 # ==========================================

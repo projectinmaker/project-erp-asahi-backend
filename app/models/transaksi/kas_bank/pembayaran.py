@@ -81,9 +81,17 @@ class PembayaranKas(BaseModel, BaseMixin):
         server_default=JENIS_TRANSAKSI_LAINNYA,
     )
 
+    # === Update #081 — jejak edit nominal Pembayaran (kolom Aksi daftar):
+    # nominal (rincian) bisa diedit kapan pun — jurnal dibalik & diposting
+    # ulang; alasan kenapa diedit WAJIB diisi dan tersimpan di sini. ===
+    alasan_edit = Column(Text, nullable=True)
+    edited_by_id = Column(UUID(as_uuid=True), ForeignKey("pengguna.id"), nullable=True)
+    edited_at = Column(DateTime(timezone=True), nullable=True)
+
     # Relationships
     kas_bank = relationship("KasBankAkun")
     jurnal = relationship("JurnalUmum")
     creator = relationship("Pengguna", foreign_keys=[created_by])
     akun_penalti = relationship("AkunPerkiraan", foreign_keys=[akun_penalti_id])
+    edited_by = relationship("Pengguna", foreign_keys=[edited_by_id])
     rincian = relationship("PembayaranRincian", back_populates="pembayaran", cascade="all, delete-orphan")

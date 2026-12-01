@@ -18,6 +18,8 @@ from app.schemas.kas_bank import (
     PenerimaanKasCreate, PenerimaanKasUpdate, PenerimaanKasResponse,
     TransferBankCreate, TransferBankUpdate, TransferBankResponse,
     NomorPreviewResponse,  # Update #16 — preview nomor dokumen di form
+    # === Update #081 — edit nominal Pembayaran (rincian + alasan wajib) ===
+    PembayaranEditNominalRequest,
 )
 # === Update #044 — Voucher Memorial (Gagal Tagih / penghapusan piutang) ===
 from app.schemas.voucher_memorial import (
@@ -147,6 +149,82 @@ def get_next_nomor_pembayaran(
     return {"nomor": svc.peek_nomor_pembayaran(db, jenis=jenis, tanggal=tanggal)}
 
 
+@router.get("/pembayaran/export")
+def export_pembayaran_list(
+    search: Optional[str] = Query(None, description="Cari berdasarkan no bukti, penerima, no nukti (paritas filter daftar)"),
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter status (DRAFT/SELESAI/BATAL)"),
+    kas_bank_id: Optional[UUID] = Query(None, description="Filter kas/bank"),
+    tanggal_from: Optional[date] = Query(None, description="Filter tanggal mulai"),
+    tanggal_to: Optional[date] = Query(None, description="Filter tanggal sampai"),
+    jenis_transaksi: Optional[str] = Query(None, description="Filter jenis transaksi (paritas filter daftar)"),
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """=== Update #081 — export daftar Pembayaran ke Excel. ===
+
+    Permintaan user (Kas & Bank → Pembayaran): "tambah fitur export ke excel".
+    Kolom mengikuti laporan Cetak Daftar / Rincian Pembayaran:
+        TANGGAL | NO DOKUMEN | NO BUKTI FISIK | KAS/BANK |
+        DIBAYARKAN KEPADA | KETERANGAN | JUMLAH | ALASAN EDIT
+    - DIBAYARKAN KEPADA = nama pemasok (settlement) atau penerima (lainnya).
+    - ALASAN EDIT (#081) = alasan edit nominal (kosong bila belum pernah
+      diedit) — jejak kenapa nominal dokumen diubah.
+    - Urutan baris kronologis (tanggal, no bukti) — sama dengan Cetak Daftar.
+    Filter mengikuti halaman daftar (Cari/Status/Kas-Bank/Dari-Sampai
+    Tanggal/Jenis Transaksi) supaya hasil export = yang sedang dilihat user.
+    Kap 2000 dokumen per export (paritas export PO #080).
+    """
+    from app.services.excel_service import workbook_from_rows, workbook_to_stream
+    from fastapi.responses import StreamingResponse
+    from app.services.reporting_ledger import local_datetime
+
+    data, _total = svc.get_pembayaran_list(
+        db, skip=0, limit=2000, search=search,
+        status=status_filter, kas_bank_id=kas_bank_id,
+        tanggal_from=tanggal_from, tanggal_to=tanggal_to,
+        jenis_transaksi=jenis_transaksi,
+    )
+    rows = sorted(
+        data,
+        key=lambda p: (p.tanggal is None, p.tanggal, p.no_bukti or ""),
+    )
+
+    def _tgl(value):
+        if not value:
+            return None
+        return local_datetime(value).strftime("%d-%b-%y")
+
+    data_rows = [
+        [
+            _tgl(p.tanggal),
+            p.no_bukti or "",
+            p.no_nukti or "",
+            (p.kas_bank.akun_perkiraan.nama if p.kas_bank and p.kas_bank.akun_perkiraan else (p.kas_bank.nama if p.kas_bank else "")) or "",
+            (p.supplier.nama if p.supplier else None) or p.penerima or "",
+            p.catatan or "",
+            float(p.total_nilai or 0),
+            (p.alasan_edit or "") if hasattr(p, "alasan_edit") else "",
+        ]
+        for p in rows
+    ]
+    wb = workbook_from_rows(
+        [
+            "TANGGAL", "NO DOKUMEN", "NO BUKTI FISIK", "KAS/BANK",
+            "DIBAYARKAN KEPADA", "KETERANGAN", "JUMLAH", "ALASAN EDIT",
+        ],
+        data_rows,
+        sheet="Pembayaran",
+        number_columns={6},
+    )
+    from datetime import datetime as _dt
+    stamp = _dt.now().strftime("%Y%m%d-%H%M")
+    return StreamingResponse(
+        workbook_to_stream(wb),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="pembayaran-{stamp}.xlsx"'},
+    )
+
+
 @router.get("/pembayaran/{pembayaran_id}", response_model=PembayaranKasResponse)
 def get_pembayaran_detail(
     pembayaran_id: UUID,
@@ -179,6 +257,41 @@ def update_pembayaran(
         return svc.update_pembayaran(db, db_obj=item, **update_data)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+
+
+# === Update #081 — EDIT NOMINAL PEMBAYARAN (kolom Aksi daftar) ===
+@router.put("/pembayaran/{pembayaran_id}/edit-nominal", response_model=PembayaranKasResponse)
+def edit_nominal_pembayaran(
+    pembayaran_id: UUID,
+    data_in: PembayaranEditNominalRequest,
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """Edit nominal (rincian) Pembayaran + alasan kenapa diedit — #081.
+
+    Bisa dipakai untuk dokumen DRAFT maupun SELESAI:
+    - DRAFT: rincian & total diganti (tanpa jurnal).
+    - SELESAI: jurnal lama otomatis DIBALIK, rincian diganti, jurnal baru
+      DIPPOSTING ULANG di tanggal dokumen yang sama (jejak audit utuh).
+    Alasan edit WAJIB — tersimpan & tampil sebagai kolom "Alasan Edit"
+    di daftar Pembayaran. Pelunasan invoice (punya alokasi faktur) ditolak.
+    """
+    item = svc.get_pembayaran_by_id(db, pembayaran_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Pembayaran Kas tidak ditemukan")
+    try:
+        obj = svc.update_pembayaran_nominal(
+            db, db_obj=item,
+            rincian_data=[r.model_dump() for r in data_in.rincian],
+            alasan=data_in.alasan,
+            user_id=current_user.id,
+        )
+        db.refresh(obj)
+        return _pembayaran_response(obj)
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/pembayaran/{pembayaran_id}/cancel")
@@ -288,6 +401,78 @@ def get_next_nomor_penerimaan(
     return {"nomor": svc.peek_nomor_penerimaan(db, jenis=jenis, tanggal=tanggal)}
 
 
+@router.get("/penerimaan/export")
+def export_penerimaan_list(
+    search: Optional[str] = Query(None, description="Cari berdasarkan no bukti, pemberi, no nukti (paritas filter daftar)"),
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter status (DRAFT/SELESAI/BATAL)"),
+    kas_bank_id: Optional[UUID] = Query(None, description="Filter kas/bank"),
+    tanggal_from: Optional[date] = Query(None, description="Filter tanggal mulai"),
+    tanggal_to: Optional[date] = Query(None, description="Filter tanggal sampai"),
+    jenis_transaksi: Optional[str] = Query(None, description="Filter jenis transaksi (paritas filter daftar)"),
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """=== Update #081 — export daftar Penerimaan (Kas & Bank) ke Excel. ===
+
+    Permintaan user (Kas & Bank → Penerimaan): "tambah fitur export ke excel".
+    Kolom mengikuti laporan Cetak Daftar / Rincian Penerimaan:
+        TANGGAL | NO DOKUMEN | NO BUKTI FISIK | KAS/BANK |
+        DITERIMA DARI | KETERANGAN | JUMLAH
+    - DITERIMA DARI = nama pelanggan (settlement) atau pemberi (lainnya).
+    - Urutan baris kronologis (tanggal, no bukti) — sama dengan Cetak Daftar.
+    Filter mengikuti halaman daftar supaya hasil export = yang dilihat user.
+    Kap 2000 dokumen per export (paritas export Pembayaran #081).
+    """
+    from app.services.excel_service import workbook_from_rows, workbook_to_stream
+    from fastapi.responses import StreamingResponse
+    from app.services.reporting_ledger import local_datetime
+
+    data, _total = svc.get_penerimaan_list(
+        db, skip=0, limit=2000, search=search,
+        status=status_filter, kas_bank_id=kas_bank_id,
+        tanggal_from=tanggal_from, tanggal_to=tanggal_to,
+        jenis_transaksi=jenis_transaksi,
+    )
+    rows = sorted(
+        data,
+        key=lambda p: (p.tanggal is None, p.tanggal, p.no_bukti or ""),
+    )
+
+    def _tgl(value):
+        if not value:
+            return None
+        return local_datetime(value).strftime("%d-%b-%y")
+
+    data_rows = [
+        [
+            _tgl(p.tanggal),
+            p.no_bukti or "",
+            p.no_nukti or "",
+            (p.kas_bank.akun_perkiraan.nama if p.kas_bank and p.kas_bank.akun_perkiraan else (p.kas_bank.nama if p.kas_bank else "")) or "",
+            (p.pelanggan.nama if p.pelanggan else None) or p.pemberi or "",
+            p.catatan or "",
+            float(p.total_nilai or 0),
+        ]
+        for p in rows
+    ]
+    wb = workbook_from_rows(
+        [
+            "TANGGAL", "NO DOKUMEN", "NO BUKTI FISIK", "KAS/BANK",
+            "DITERIMA DARI", "KETERANGAN", "JUMLAH",
+        ],
+        data_rows,
+        sheet="Penerimaan",
+        number_columns={6},
+    )
+    from datetime import datetime as _dt
+    stamp = _dt.now().strftime("%Y%m%d-%H%M")
+    return StreamingResponse(
+        workbook_to_stream(wb),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="penerimaan-{stamp}.xlsx"'},
+    )
+
+
 @router.get("/penerimaan/{penerimaan_id}", response_model=PenerimaanKasResponse)
 def get_penerimaan_detail(
     penerimaan_id: UUID,
@@ -373,7 +558,15 @@ def create_transfer(
     db: Session = Depends(get_current_db),
     current_user: Pengguna = Depends(get_current_user),
 ):
-    """Buat Pindah Buku baru (auto-generate no transfer + auto-post jurnal)."""
+    """Buat Pindah Buku baru.
+
+    === Update #081 — status MANUAL (tidak auto-final): dokumen tersimpan
+    sebagai DRAFT; jurnal diposting & status naik ke SELESAI HANYA saat user
+    menekan tombol "Selesaikan" di daftar (POST /transfer/{id}/selesaikan).
+    Permintaan user: "status untuk pindah buku jangan langsung selesai itu
+    manual saja". Konfigurasi persetujuan (Preferensi ▸ Persetujuan) tetap
+    dihormati oleh tombol Selesaikan (aktif → berhenti di PENDING dulu). ===
+    """
     try:
         obj = svc.create_transfer(
             db=db,
@@ -386,15 +579,44 @@ def create_transfer(
             auto_post_jurnal=False,  # Posting requires approved workflow.
             created_by=current_user.id,
         )
-        # === Update #071 — finalisasi mengikuti konfigurasi persetujuan jenis
-        # dokumen ini (Preferensi ▸ Persetujuan): non-aktif → langsung final
-        # (posting jurnal); aktif → menunggu approver (1 tahap; approve =
-        # final) lewat kolom "Persetujuan" di daftar dokumen. ===
-        workflow_service.direct_complete(db, current_user, 'transfer_bank', obj.id)
         db.refresh(obj)
         return obj
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
+# === Update #081 — Pindah Buku: finalisasi MANUAL (posting jurnal + SELESAI). ===
+@router.post("/transfer/{transfer_id}/selesaikan", response_model=TransferBankResponse)
+def selesaikan_transfer(
+    transfer_id: UUID,
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """Selesaikan Pindah Buku DRAFT (posting jurnal + status SELESAI) — #081.
+
+    Dipanggil tombol "Selesaikan" di kolom Aksi daftar Pindah Buku (status
+    manual — create tidak lagi auto-final). Idempotent untuk dokumen yang
+    sudah final (jurnal sudah ada → dikembalikan apa adanya). Bila jenis
+    dokumen transfer_bank diaktifkan di Preferensi ▸ Persetujuan, finalisasi
+    berhenti di PENDING menunggu approver (perilaku #071 tetap berlaku).
+    """
+    item = svc.get_transfer_by_id(db, transfer_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Pindah Buku tidak ditemukan")
+    status_val = (getattr(item.status, "value", item.status) or "").upper()
+    if status_val == "BATAL":
+        raise HTTPException(status_code=400, detail="Pindah Buku sudah dibatalkan")
+    if getattr(item, "jurnal_umum_id", None):
+        db.refresh(item)
+        return item  # Sudah final — idempotent.
+    try:
+        workflow_service.direct_complete(db, current_user, 'transfer_bank', item.id)
+        db.refresh(item)
+        return item
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("/transfer/{transfer_id}", response_model=TransferBankResponse)

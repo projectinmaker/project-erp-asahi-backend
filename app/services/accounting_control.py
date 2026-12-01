@@ -48,7 +48,14 @@ def accounting_lock(db):
 # stok/jurnal/periode); service-nya sendiri yang memvalidasi field mana yang
 # boleh berubah dan menolak perubahan field berdampak stok/jurnal dengan
 # pesan yang jelas. ===
-_UPDATE_POSTED_SAFE = {('app.services.pembelian_service', 'update_penerimaan')}
+# === Update #081 — update_pembayaran_nominal (kas_bank_service): edit nominal
+# Pembayaran dari kolom Aksi daftar — fungsi MENGGELOLA sendiri dokumen
+# posted-nya (jurnal lama dibalik → rincian diganti → jurnal baru diposting
+# ulang), jadi guard require_unposted bawaan decorator dilewati. ===
+_UPDATE_POSTED_SAFE = {
+    ('app.services.pembelian_service', 'update_penerimaan'),
+    ('app.services.kas_bank_service', 'update_pembayaran_nominal'),
+}
 
 
 def atomic_accounting_write(function):

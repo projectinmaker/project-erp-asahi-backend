@@ -11,7 +11,7 @@ Menghandle CRUD + auto-posting jurnal untuk:
 from app.services.accounting_control import atomic_accounting_write, require_unposted, require_no_stock_movement
 from app.services.posting_service import reverse_journal
 
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 from decimal import Decimal
 from typing import List, Optional, Tuple
 from uuid import UUID
@@ -480,6 +480,109 @@ def cancel_pembayaran(db: Session, db_obj: PembayaranKas, user_id: Optional[UUID
     db.commit()
     db.refresh(db_obj)
     logger.info(f"PembayaranKas cancelled: {db_obj.no_bukti}")
+    return db_obj
+
+
+# ==========================================
+# === Update #081 — EDIT NOMINAL PEMBAYARAN (rincian + alasan wajib) ===
+# ==========================================
+@atomic_accounting_write
+def update_pembayaran_nominal(
+    db: Session,
+    db_obj: PembayaranKas,
+    rincian_data: list,
+    alasan: Optional[str],
+    user_id: Optional[UUID] = None,
+) -> PembayaranKas:
+    """Edit nominal (rincian) Pembayaran dari kolom Aksi daftar + alasan edit.
+
+    Permintaan user #081: "tambah fitur edit di kolom Aksi Pembayaran agar
+    nominalnya bisa diedit dan tambahkan kolom alasan kenapa diedit".
+
+    Perilaku:
+    - Dokumen DRAFT: rincian diganti, total dihitung ulang (tanpa jurnal).
+    - Dokumen SELESAI (posted): jurnal lama DIBALIK dulu (same-date reversal,
+      keterangan memuat alasan), rincian diganti, lalu jurnal BARU diposting
+      ulang di tanggal dokumen yang sama — jejak audit utuh (jurnal pembalik
+      + jurnal baru + event workflow 'edit' oleh decorator).
+    - Alasan edit WAJIB (disimpan ke kolom alasan_edit — kolom "Alasan Edit"
+      di daftar Pembayaran; edited_by/edited_at ikut tercatat).
+    - Pembayaran PELUNASAN INVOICE (punya alokasi faktur) ditolak: nominalnya
+      terikat alokasi invoice — batalkan & buat pelunasan baru.
+    - Akun lawan yang SAMA boleh dipakai berkali-kali (#081) — guard duplikat
+      tidak ada; guard piutang/hutang Transaksi Lainnya tetap berlaku.
+    """
+    status_val = (getattr(db_obj.status, "value", db_obj.status) or "").upper()
+    if status_val == "BATAL":
+        raise ValueError("Pembayaran sudah dibatalkan, tidak bisa diedit")
+    if list(getattr(db_obj, "alokasi", None) or []):
+        raise ValueError(
+            "Pembayaran pelunasan invoice tidak bisa diedit nominalnya — nominal "
+            "terikat alokasi faktur pelunasan. Batalkan dokumen ini dan buat "
+            "pelunasan baru."
+        )
+    alasan_final = (alasan or "").strip()
+    if not alasan_final:
+        raise ValueError("Alasan edit wajib diisi")
+    if not rincian_data:
+        raise ValueError("Rincian pembayaran wajib diisi")
+
+    # Guard jenis transaksi (mirror create): Transaksi Lainnya tidak boleh
+    # memakai akun piutang/hutang tanpa alokasi invoice.
+    jenis = (getattr(db_obj, "jenis_transaksi", None) or JENIS_TRANSAKSI_LAINNYA)
+    if jenis == JENIS_TRANSAKSI_LAINNYA:
+        for r in rincian_data:
+            _validate_akun_lawan_bukan_piutang_hutang(db, r.get("akun_perkiraan_id"))
+
+    rows = []
+    total = Decimal("0")
+    for r in rincian_data:
+        nilai = Decimal(str(r.get("nilai", 0)))
+        if nilai <= 0:
+            raise ValueError("Semua rincian harus bernilai lebih dari 0")
+        total += nilai
+        rows.append((r["akun_perkiraan_id"], nilai, (r.get("keterangan") or None)))
+
+    was_posted = getattr(db_obj, "jurnal_umum_id", None) is not None
+    if was_posted:
+        reverse_journal(
+            db, db_obj.jurnal_umum_id, user_id or db_obj.created_by,
+            reason=f"Edit nominal {db_obj.no_bukti}: {alasan_final}",
+        )
+        db_obj.jurnal_umum_id = None
+        db_obj.status = StatusTransaksi.DRAFT
+
+    # Ganti seluruh baris rincian (jumlah baris & akun boleh berubah;
+    # akun sama boleh muncul lebih dari sekali — #081).
+    db.query(PembayaranRincian).filter(
+        PembayaranRincian.pembayaran_id == db_obj.id
+    ).delete(synchronize_session=False)
+    for akun_id, nilai, ket in rows:
+        db.add(PembayaranRincian(
+            pembayaran_id=db_obj.id,
+            akun_perkiraan_id=akun_id,
+            nilai=nilai,
+            keterangan=ket,
+        ))
+    db_obj.total_nilai = total
+    # === Update #081 — jejak alasan edit ===
+    db_obj.alasan_edit = alasan_final
+    db_obj.edited_by_id = user_id or db_obj.created_by
+    db_obj.edited_at = datetime.now(timezone.utc)
+    db.flush()
+
+    from app.services.document_totals import refresh_totals
+    refresh_totals(db_obj)
+
+    if was_posted:
+        # Posting ulang jurnal dari rincian baru (tanggal dokumen tetap).
+        post_pembayaran(db, db_obj, user_id or db_obj.created_by, is_settlement=False)
+    db.flush()
+    db.refresh(db_obj)
+    logger.info(
+        f"PembayaranKas nominal edited: {db_obj.no_bukti} | total={total} | "
+        f"alasan={alasan_final}"
+    )
     return db_obj
 
 
