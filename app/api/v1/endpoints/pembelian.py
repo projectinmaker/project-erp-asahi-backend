@@ -53,6 +53,13 @@ from app.services.purchase_validation import (
     get_qty_invoiced_for_po_detail,
 )
 from app.schemas.workflow import HardDeleteRequest
+# === Update #084 — FIX IMPORT ITEM ROP ===
+# POST /produksi/request-order-part/import-parse (dan parse-import PO)
+# tertolak 400 "Header Idempotency-Key wajib diisi untuk membuat dokumen"
+# padahal endpoint hanya mem-parse file Excel (tanpa persist). Injector di
+# bawah menempel header Idempotency-Key otomatis khusus path parse-import.
+# Side-effect install — sekali per proses, idempotent, lihat modulnya.
+from app.utils import asahi_idempotency_fix  # noqa: E402,F401
 
 
 def _service_kwargs(fn, data: dict) -> dict:
