@@ -32,7 +32,10 @@ from app.models.detail.penerimaan_rincian import PenerimaanRincian
 from app.models.master.kas_bank_akun import KasBankAkun
 from app.models.master.pengguna import Pengguna
 from app.models.transaksi.payment_allocation import PaymentAllocation
-from app.models.transaksi.jurnal import RefModule
+# === Update #083 — JurnalUmum dipakai _detach_stale_journals (fix edit
+# nominal ditolak "Dokumen sumber sudah memiliki jurnal untuk jenis
+# posting ini" — lihat update_pembayaran_nominal). ===
+from app.models.transaksi.jurnal import RefModule, JurnalUmum
 from app.services.posting_service import auto_posting_jurnal, JurnalEntryItem
 from app.services.setting_akun_service import (
     get_akun_id_or_raise,
@@ -484,6 +487,99 @@ def cancel_pembayaran(db: Session, db_obj: PembayaranKas, user_id: Optional[UUID
 
 
 # ==========================================
+# === Update #083 — DETACH JURNAL LAMA DARI IDENTITAS DOKUMEN ===
+# ==========================================
+def _detach_stale_journals(db: Session, db_obj, keep_ids=()) -> int:
+    """Lepas ref_module / ref_id / ref_no jurnal-jurnal lama dokumen kas.
+
+    Fix bug #083: edit nominal Pembayaran dokumen SELESAI ditolak dengan
+    "Dokumen sumber sudah memiliki jurnal untuk jenis posting ini".
+
+    Akar masalah: ``auto_posting_jurnal`` (posting_service) menjalankan guard
+    anti-posting-ganda — bila sudah ada jurnal yang menunjuk dokumen sumber
+    (ref_module/ref_id/ref_no) untuk jenis posting yang sama, posting ulang
+    ditolak. Problemnya, saat edit nominal #081 jurnal lama HANYA dibalik
+    (reverse_journal) — jurnal lama + jurnal pembaliknya TETAP memegang ref
+    dokumen, jadi guard selalu menolak jurnal baru (setiap kali nominal
+    dikurangi MAUPUN ditambah — keduanya gagal dengan notice yang sama).
+
+    Solusi: setelah jurnal lama dibalik, seluruh jurnal "usang" dokumen ini
+    (jurnal lama aktif, jurnal pembaliknya, dan sisa jurnal edit-edit
+    sebelumnya yang masih ter-link) dilepas ref-nya (ref_module/ref_id/
+    ref_no → NULL). Keterangan jurnal TIDAK disentuh — keterangan jurnal
+    pembalik memuat no bukti + alasan edit ("Edit nominal VC ASI/2026/001:
+    nombok 30rb") dan keterangan jurnal lama memuat no bukti juga, jadi
+    jejak audit tetap terbaca di Daftar Jurnal / Buku Besar. Jurnal baru
+    hasil edit menjadi SATU-SATUNYA jurnal aktif yang menunjuk dokumen —
+    guard duplikat lolos dan edit tersimpan.
+
+    Aman dipanggil berulang (idempotent): bila tidak ada jurnal usang,
+    tidak ada yang diubah. Dipanggil di dalam transaksi
+    atomic_accounting_write — rollback otomatis bila ada yang gagal.
+
+    Return: jumlah jurnal yang dilepas ref-nya.
+    """
+    stale_ids = set()
+
+    # 1) Jurnal aktif dokumen (jurnal_umum_id) — bila masih terpasang.
+    active_jid = getattr(db_obj, "jurnal_umum_id", None)
+    if active_jid is not None:
+        stale_ids.add(active_jid)
+
+    # 2) Jurnal yang masih menunjuk dokumen lewat no bukti (ref_no — string,
+    #    type-safe utk semua tipe kolom). Menangkap jurnal aktif era #081
+    #    yang ref_id-nya tidak menunjuk dokumen maupun jurnal edit sebelumnya.
+    no_bukti = getattr(db_obj, "no_bukti", None)
+    if no_bukti:
+        for j in db.query(JurnalUmum).filter(JurnalUmum.ref_no == no_bukti).all():
+            stale_ids.add(j.id)
+
+    # 3) Jurnal yang menunjuk dokumen lewat ref_id (bisa UUID ataupun string —
+    #    coba keduanya; query yang tipe kolomnya tak kompatibel dilewati).
+    doc_id = getattr(db_obj, "id", None)
+    if doc_id is not None:
+        for cand in (doc_id, str(doc_id)):
+            try:
+                rows = db.query(JurnalUmum).filter(JurnalUmum.ref_id == cand).all()
+            except Exception:  # noqa: BLE001 — tipe kolom tak kompatibel
+                continue
+            for j in rows:
+                stale_ids.add(j.id)
+
+    # 4) Jurnal pembalik atas jurnal-jurnal usang (termasuk hasil
+    #    reverse_journal yang baru saja dibuat oleh pemanggil).
+    if stale_ids:
+        for r in db.query(JurnalUmum).filter(
+            JurnalUmum.reversal_of_id.in_(list(stale_ids))
+        ).all():
+            stale_ids.add(r.id)
+
+    stale_ids -= {k for k in (keep_ids or ()) if k}
+
+    detached = 0
+    for jid in stale_ids:
+        j = db.get(JurnalUmum, jid)
+        if j is None:
+            continue
+        # Keterangan memuat no bukti (+ alasan edit utk jurnal pembalik) —
+        # identitas manusiawi tetap terbaca; hanya ref struktural yang dilepas.
+        if j.ref_module is not None or j.ref_id is not None or j.ref_no is not None:
+            j.ref_module = None
+            j.ref_id = None
+            j.ref_no = None
+            db.add(j)
+            detached += 1
+    if detached:
+        db.flush()
+        logger.info(
+            f"Update #083: {detached} jurnal lama dokumen "
+            f"{getattr(db_obj, 'no_bukti', db_obj.id)} dilepas ref-nya "
+            f"(reverse + repost edit nominal)"
+        )
+    return detached
+
+
+# ==========================================
 # === Update #081 — EDIT NOMINAL PEMBAYARAN (rincian + alasan wajib) ===
 # ==========================================
 @atomic_accounting_write
@@ -505,6 +601,10 @@ def update_pembayaran_nominal(
       keterangan memuat alasan), rincian diganti, lalu jurnal BARU diposting
       ulang di tanggal dokumen yang sama — jejak audit utuh (jurnal pembalik
       + jurnal baru + event workflow 'edit' oleh decorator).
+      Update #083: jurnal lama/pembalik yang sudah dibalik juga DILEPAS dari
+      ref dokumen (lihat _detach_stale_journals) supaya posting ulang tidak
+      ditolak guard "Dokumen sumber sudah memiliki jurnal untuk jenis
+      posting ini".
     - Alasan edit WAJIB (disimpan ke kolom alasan_edit — kolom "Alasan Edit"
       di daftar Pembayaran; edited_by/edited_at ikut tercatat).
     - Pembayaran PELUNASAN INVOICE (punya alokasi faktur) ditolak: nominalnya
@@ -549,8 +649,22 @@ def update_pembayaran_nominal(
             db, db_obj.jurnal_umum_id, user_id or db_obj.created_by,
             reason=f"Edit nominal {db_obj.no_bukti}: {alasan_final}",
         )
+        # === Update #083 — FIX "Dokumen sumber sudah memiliki jurnal untuk
+        # jenis posting ini" saat edit nominal dokumen SELESAI (mau nominal
+        # dikurangi MAUPUN ditambah, keduanya sempat ditolak): jurnal lama +
+        # jurnal pembaliknya (+ sisa jurnal edit sebelumnya) dilepas dari
+        # identitas dokumen supaya guard anti-posting-ganda di
+        # auto_posting_jurnal tidak menolak jurnal baru. Dipanggil SEBELUM
+        # jurnal_umum_id di-NULL-kan supaya helper tahu jurnal aktifnya. ===
+        _detach_stale_journals(db, db_obj)
         db_obj.jurnal_umum_id = None
         db_obj.status = StatusTransaksi.DRAFT
+    else:
+        # === Update #083 — defensive: dokumen DRAFT yang masih menyisakan
+        # jurnal lama ter-link (mis. sisa alur edit era #081) ikut dibersihkan
+        # supaya penyelesaian/posting dokumen tidak mentok guard duplikat
+        # yang sama. Tidak ada jurnal ter-link → tidak ada yang diubah. ===
+        _detach_stale_journals(db, db_obj)
 
     # Ganti seluruh baris rincian (jumlah baris & akun boleh berubah;
     # akun sama boleh muncul lebih dari sekali — #081).
@@ -570,6 +684,13 @@ def update_pembayaran_nominal(
     db_obj.edited_by_id = user_id or db_obj.created_by
     db_obj.edited_at = datetime.now(timezone.utc)
     db.flush()
+
+    # === Update #083 — expire relasi rincian SEBELUM dipakai refresh_totals
+    # & post_pembayaran: baris lama dihapus dengan synchronize_session=False,
+    # jadi koleksi in-memory db_obj.rincian MASIH memuat objek baris lama —
+    # tanpa expire, total/jurnal baru bisa dihitung & diposting dari rincian
+    # LAMA padahal barisnya sudah diganti (doc total ≠ jurnal). ===
+    db.expire(db_obj, ["rincian"])
 
     from app.services.document_totals import refresh_totals
     refresh_totals(db_obj)
