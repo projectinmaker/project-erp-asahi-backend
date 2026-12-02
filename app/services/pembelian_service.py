@@ -2360,9 +2360,19 @@ def create_penerimaan(
 
         # Buat detail
         for d in details_data:
+            # === Update #090 — validasi DINI harga perolehan negatif.
+            #     Sebelumnya nilai negatif (akibat formula persen basi di
+            #     prefill PO→Penerimaan frontend) lolos tersimpan — create
+            #     COMMIT lebih dulu — dan baru ditolak finish_penerimaan di
+            #     transaksi kedua → 400 namun record PB sudah tertinggal
+            #     ("yatim"). Tolak di awal supaya request gagal BERSIH
+            #     tanpa menyisakan data. ===
+            hp = d.get("harga_perolehan")
+            if hp is not None and Decimal(hp) < 0:
+                raise ValueError('Harga perolehan tidak boleh negatif')
             detail = PenerimaanBarangDetail(
                 penerimaan_barang_id=pb.id,
-                harga_perolehan=d.get("harga_perolehan"),
+                harga_perolehan=hp,
                 tanggal_kedaluwarsa=d.get("tanggal_kedaluwarsa"),
                 # === Update #076 — barang_id opsional (item bebas dari baris PO
                 # bebas): baris barang NULL tidak menggerakkan stok saat
