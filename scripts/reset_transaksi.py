@@ -203,6 +203,9 @@ Efek setelah reset (yang diharapkan):
       (supplier-from-coa) — tetap ada dan bebas dipakai ulang.
 
 Changelog:
+    2026-12-03  + WIPE : sales_order_penawaran (tabel penghubung Sales Order
+                         dengan Penawaran). Sebelumnya belum terklasifikasi
+                         sehingga script menolak jalan.
     2026-11-19  + AUTO_WIPE_WITH_MASTER: approval_approver ikut dihapus
                          otomatis bila --reset-master menyentuh master yang
                          ditunjuk FK-nya (mis. karyawan). Hanya tabel di
@@ -386,6 +389,7 @@ WIPE_TABLES = frozenset({
     "sales_order",
     "sales_order_detail",
     "sales_order_termin",
+    "sales_order_penawaran",
     "pengiriman_barang",
     "pengiriman_barang_detail",
     "sales_invoice",
@@ -437,6 +441,7 @@ WIPE_GROUPS = [
     ("Penjualan", [
         "penawaran", "penawaran_detail", "penawaran_katalog_item",
         "sales_order", "sales_order_detail", "sales_order_termin",
+        "sales_order_penawaran",
         "pengiriman_barang", "pengiriman_barang_detail",
         "sales_invoice", "sales_invoice_detail", "sales_retur", "sales_retur_detail",
         "tukar_faktur", "tukar_faktur_detail",
