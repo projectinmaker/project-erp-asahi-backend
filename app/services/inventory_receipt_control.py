@@ -228,9 +228,11 @@ def _match_invoice_to_receipts(db, inv, default_account_id=None):
         - Match greedily sampai invoice line fully matched atau receipts habis.
         - Kalau invoice line tidak dapat match full → sisa tetap diposting
           sebagai direct purchase (akan ditangani caller sebagai 'unmatched portion').
-        - matched_unit_cost = invoice line harga (bukan receipt harga), karena
-          PPN input VAT dihitung dari invoice price.
-        - matched_value = matched_qty * matched_unit_cost (dari invoice price)
+        - matched_unit_cost = unit NETO invoice line (harga − diskon baris −
+          porsi pro-rata diskon global; === Update #091 ===) — bukan receipt
+          harga dan bukan lagi harga bruto, supaya nilai clearing & PPN input
+          VAT konsisten atas dasar neto (dasar pajak).
+        - matched_value = matched_qty * matched_unit_cost (neto invoice)
 
     Idempotency:
         - Existing match rows milik invoice ini dihitung sebagai 'already matched',
@@ -295,6 +297,25 @@ def _match_invoice_to_receipts(db, inv, default_account_id=None):
     new_matches = []
     unmatched_invoice_detail_ids = []
 
+    # === Update #091 — DISKON NOMINAL (#086) KINI DIDUKUNG: unit cost match
+    # kini NETO per baris. line_neto = harga × qty − diskon baris; diskon
+    # GLOBAL dialokasikan pro-rata atas line_neto tiap baris supaya
+    # Σ (unit_neto × qty) = dasar_pajak (= sub_total bruto − total_diskon) —
+    # konsisten dengan basis validasi clearing. Sebelum #091: unit = harga
+    # BRUTO → bila ada diskon, Σ matched melebihi basis; itulah asal
+    # larangan "diskon belum didukung" yang kini dihapus. Invoice TANPA
+    # diskon: unit_neto = harga → perilaku & nilai lama identik. ===
+    diskon_global = Decimal(getattr(inv, 'diskon_global', 0) or 0)
+    line_neto_total = sum(
+        (
+            (Decimal(l.harga or 0) * l.qty)
+            - Decimal(getattr(l, 'diskon', 0) or 0)
+            for l in inv.details
+            if l.qty and l.qty > 0
+        ),
+        Decimal(0),
+    )
+
     for inv_line in inv.details:
         if inv_line.qty <= 0:
             continue
@@ -312,7 +333,27 @@ def _match_invoice_to_receipts(db, inv, default_account_id=None):
             unmatched_invoice_detail_ids.append(inv_line.id)
             continue
 
-        invoice_unit_cost = Decimal(inv_line.harga or 0)
+        # === Update #091 — matched_unit_cost/matched_value = NETO invoice
+        #     (harga − diskon baris − porsi pro-rata diskon global), bukan
+        #     harga bruto. matched_value inilah yang dialokasikan clearing
+        #     dan di-debit jurnal invoice. ===
+        line_neto = (
+            (Decimal(inv_line.harga or 0) * inv_line.qty)
+            - Decimal(getattr(inv_line, 'diskon', 0) or 0)
+        )
+        if line_neto < 0:
+            line_neto = Decimal(0)
+        global_share = (
+            (diskon_global * line_neto / line_neto_total)
+            if diskon_global and line_neto_total > 0
+            else Decimal(0)
+        )
+        neto_after_global = line_neto - global_share
+        invoice_unit_cost = (
+            (neto_after_global / inv_line.qty)
+            if inv_line.qty
+            else Decimal(inv_line.harga or 0)
+        )
         # Match greedy
         for entry in pool:
             if to_match <= 0:
@@ -510,15 +551,19 @@ def clearing_entries(db, inv, basis):
             - Kalau GRNI configured tapi tidak ada eligible receipts
             - Kalau ada receipt GRNI yang sudah direversal
             - Kalau supplier akun GRNI == supplier akun utang
-            - Kalau diskon global diisi (clearing belum support diskon global)
-    """
-    # Diskon global masih belum didukung (sama seperti versi lama)
-    if inv.total_diskon:
-        raise ValueError(
-            'Clearing GRNI belum mendukung diskon global; '
-            'gunakan harga penerimaan dan diskon per baris yang sesuai'
-        )
 
+    === Update #091 — DISKON NOMINAL (#086) KINI DIDUKUNG: guard lama
+        ``if inv.total_diskon: raise 'Clearing GRNI belum mendukung diskon
+        global'`` DIHAPUS. total_diskon = Σ diskon baris + diskon global →
+        guard itu menolak SEMUA invoice ber-diskon saat posting, SEBELUM
+        eligibility penerimaan dicek — akibatnya alur LPPB → Penerimaan →
+        Invoice (maupun PO → Invoice langsung) gagal 400 walau penerimaan
+        sudah dibuat & selesai; pesan ber-kata "GRNI" lalu diterjemahkan
+        frontend menjadi "barang PO ini belum diterima" (menyesatkan —
+        root cause laporan user #091). Nilai match kini unit NETO invoice
+        (diskon baris + porsi pro-rata diskon global) sehingga Σ clearing
+        tetap konsisten dengan basis dasar_pajak. ===
+    """
     grni_account_id = configured_grni(db)
 
     rows = [r for r in db.query(PenerimaanBarang).filter_by(purchase_invoice_id=inv.id).all()
@@ -547,9 +592,14 @@ def clearing_entries(db, inv, basis):
     # Kalau ada unmatched invoice lines dan GRNI configured, tetap diizinkan
     # asalkan ada match lain — sisa unmatched akan masuk akun PEMBELIAN (caller handle).
     if grni_account_id and not grni_clearing:
+        # === Update #091 — teks petunjuk disesuaikan model periodik #069
+        #     (penerimaan baru tidak berjurnal; syarat cukup SELESAI +
+        #     supplier sama + tanggal ≤ invoice). Prefix pesan sengaja tetap
+        #     — form invoice menerjemahkannya menjadi petunjuk penerimaan. ===
         raise ValueError(
             'GRNI aktif tetapi tidak ada penerimaan GRNI yang eligible untuk invoice ini. '
-            'Pastikan penerimaan sudah SELESAI dan jurnal GRNI sudah POSTED serta belum direversal.'
+            'Pastikan penerimaan sudah SELESAI (tidak dibatalkan), suppliernya sama, '
+            'dan tanggalnya tidak setelah tanggal invoice.'
         )
 
     # Validasi total clearing vs basis (dengan toleransi rounding)
