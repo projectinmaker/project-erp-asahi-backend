@@ -47,6 +47,7 @@ from app.models.transaksi.penjualan.pengiriman_barang import PengirimanBarang
 from app.models.transaksi.penjualan.sales_invoice import SalesInvoice
 from app.models.transaksi.penjualan.sales_retur import SalesRetur
 from app.models.transaksi.penjualan.penawaran import Penawaran
+from app.models.transaksi.penjualan.sales_order_penawaran import SalesOrderPenawaran
 from app.models.transaksi.penjualan.tukar_faktur import TukarFaktur
 
 # Transaksi - Pembelian
@@ -134,6 +135,7 @@ __all__ = [
     "SalesInvoice",
     "SalesRetur",
     "Penawaran",
+    "SalesOrderPenawaran",
     "PenawaranKatalogItem",
     "SalesOrderTermin",
     "TukarFaktur",

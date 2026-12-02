@@ -25,7 +25,9 @@ class PurchaseInvoice(BaseModel, BaseMixin):
     syarat_bayar = relationship("SyaratBayar")
     supplier_id = Column(UUID(as_uuid=True), ForeignKey("supplier.id"), nullable=False)
     alamat = Column(Text, nullable=True)
-    diskon_global = Column(Numeric(5, 2), default=0, nullable=True)
+    # === Update #086 — diskon_global NOMINAL Rp (semula persen; dilebarkan
+    #     5,2 → 18,2 + backfill oleh migrasi cp0000000044). ===
+    diskon_global = Column(Numeric(18, 2), default=0, nullable=True)
     ppn = Column(Numeric(5, 2), default=11, nullable=False)
     sub_total = Column(Numeric(18, 2), default=0, nullable=False)
     total_diskon = Column(Numeric(18, 2), default=0, nullable=False)

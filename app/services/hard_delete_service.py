@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     AsetTetap, PaymentAllocation, PenerimaanBarang, PengirimanBarang, PurchaseInvoice,
-    PurchaseOrder, PurchaseRetur, SalesInvoice, SalesOrder, SalesRetur,
+    PurchaseOrder, PurchaseRetur, SalesInvoice, SalesOrder, SalesOrderPenawaran, SalesRetur,
 )
 from app.models.transaksi.asset_event import AssetEvent
 from app.models.transaksi.deleted_document_log import DeletedDocumentLog
@@ -206,9 +206,18 @@ def _apply_guards(db: Session, document_type: str, obj):
 
     # === Update #032 — penawaran yang sudah dipakai SO tidak boleh dihapus:
     # SO menaut penawaran_id (repeat order); menghapus memutus riwayat/audit.
-    # Penawaran yang belum pernah dipakai (DRAFT umumnya) tetap bisa dihapus. ===
+    # Penawaran yang belum pernah dipakai (DRAFT umumnya) tetap bisa dihapus.
+    # === Update #086 — pemakaian non-primer via junction (merge 2 penawaran
+    # → 1 SO) ikut dihitung: penawaran sumber tambahan juga tidak boleh
+    # dihapus bila SO gabungannya masih ada. ===
     if document_type == 'penawaran':
         used = db.query(func.count(SalesOrder.id)).filter(SalesOrder.penawaran_id == obj.id).scalar() or 0
+        used_junction = (
+            db.query(func.count(SalesOrderPenawaran.id))
+            .filter(SalesOrderPenawaran.penawaran_id == obj.id)
+            .scalar() or 0
+        )
+        used = max(used, used_junction)
         if used > 0:
             raise ValueError(
                 f'Penawaran sudah dipakai membuat {used} Sales Order — tidak dapat '

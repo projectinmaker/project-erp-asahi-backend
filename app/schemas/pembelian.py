@@ -89,6 +89,8 @@ class PurchaseOrderDetailBase(BaseSchema):
     item_satuan: Optional[str] = None
     harga: Decimal = Decimal("0")
     qty: int = 0
+    # === Update #086 — diskon baris NOMINAL Rp (semula persen):
+    # sub_total per baris = harga × qty − diskon. ===
     diskon: Optional[Decimal] = Decimal("0")
     sub_total: Decimal = Decimal("0")
     # Phase B — UOM on detail
@@ -151,6 +153,7 @@ class PurchaseOrderBase(BaseSchema):
     supplier_id: UUID
     tanggal_kirim: Optional[datetime] = None
     alamat: Optional[str] = None
+    # === Update #086 — diskon global NOMINAL Rp (semula persen). ===
     diskon_global: Optional[Decimal] = Decimal("0")
     ppn: Decimal = Decimal("11")
     # === Update ASAHI — pilihan PPh23/PPN saat input PO (bisa keduanya,
@@ -432,6 +435,8 @@ class PurchaseInvoiceDetailBase(BaseSchema):
     item_satuan: Optional[str] = None
     harga: Decimal = Decimal("0")
     qty: int = 0
+    # === Update #086 — diskon baris NOMINAL Rp (semula persen):
+    # sub_total per baris = harga × qty − diskon. ===
     diskon: Optional[Decimal] = Decimal("0")
     sub_total: Decimal = Decimal("0")
     # Phase D: UOM on detail
@@ -466,6 +471,7 @@ class PurchaseInvoiceBase(BaseSchema):
     supplier_id: UUID
     no_faktur: str
     alamat: Optional[str] = None
+    # === Update #086 — diskon global NOMINAL Rp (semula persen). ===
     diskon_global: Optional[Decimal] = Decimal("0")
     # AUD-10 (update #04): default None = pakai tarif global (app_setting
     # RATE_PPN) — di-resolve endpoint sebelum service; klien tetap bisa kirim

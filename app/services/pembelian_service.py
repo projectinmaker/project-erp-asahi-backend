@@ -145,8 +145,11 @@ def _assert_po_details_replaceable(db: Session, db_obj: PurchaseOrder) -> None:
 
 
 def _hitung_total_detail_with_diskon(details_data: list) -> Tuple[Decimal, Decimal]:
-    """Hitung sub_total dan total_diskon dari list detail (harga * qty, diskon per line).
-    Mengembalikan (sub_total_bruto, total_diskon_nilai).
+    """Hitung sub_total dan total_diskon dari list detail.
+
+    === Update #086 — diskon baris NOMINAL Rp (semula persen): potongan =
+    nilai diskon apa adanya. Mengembalikan (sub_total_bruto,
+    total_diskon_nilai). ===
     """
     sub_total = Decimal("0")
     total_diskon = Decimal("0")
@@ -155,7 +158,7 @@ def _hitung_total_detail_with_diskon(details_data: list) -> Tuple[Decimal, Decim
         qty = safe_int(d.get("qty"))
         diskon = safe_decimal(d.get("diskon"))
         line_total = harga * qty
-        diskon_nilai = line_total * diskon / Decimal("100")
+        diskon_nilai = diskon
         sub_total += line_total
         total_diskon += diskon_nilai
         d["sub_total"] = line_total - diskon_nilai
@@ -2548,7 +2551,14 @@ def finish_penerimaan(db: Session, db_obj: PenerimaanBarang) -> PenerimaanBarang
             lines = [r for r in db_obj.purchase_order.details if r.barang_id == detail.barang_id]
             if len(lines) != 1:
                 raise ValueError('Isi hargaPerolehan; harga dari PO tidak dapat ditentukan secara unik')
-            cost = lines[0].harga * (Decimal(100) - lines[0].diskon) / Decimal(100)
+            # === Update #086 — diskon line PO NOMINAL: harga satuan neto =
+            # (harga × qty − diskon) / qty (semula harga × (100 − %)/100). ===
+            po_line = lines[0]
+            po_diskon = po_line.diskon or Decimal(0)
+            if po_line.qty and po_line.qty > 0:
+                cost = (po_line.harga * po_line.qty - po_diskon) / po_line.qty
+            else:
+                cost = po_line.harga
         if cost < 0:
             raise ValueError('Harga perolehan tidak boleh negatif')
         detail.harga_perolehan = cost

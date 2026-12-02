@@ -197,6 +197,11 @@ def create_sales_order(
     # === Update #032 — link ke Penawaran sumber (form SO "Pilih Penawaran"
     # / tombol konversi; repeat order: satu penawaran → banyak SO) ===
     penawaran_id: Optional[UUID] = None,
+    # === Update #086 — BEBERAPA penawaran sumber (merge 2 penawaran → 1 SO):
+    # daftar ID seluruh penawaran sumber. penawaran_id tetap dipakai sebagai
+    # SUMBER PRIMER (penawaran pertama); junction sales_order_penawaran
+    # menyimpan daftar lengkap. ===
+    penawaran_ids: Optional[list] = None,
 ) -> SalesOrder:
     """Buat SalesOrder baru beserta detail + biaya tambahan.
     - Generate no_pesanan otomatis
@@ -226,6 +231,11 @@ def create_sales_order(
     Update #033 — pemakaian penawaran sumber menaikkan statusnya DRAFT/DIPROSES
     → SELESAI (konsisten dengan convert_to_so; jalur form sebelumnya membiarkan
     penawaran tetap DRAFT — inkonsisten dengan badge "dipakai N× SO").
+
+    Update #086 — penawaran_ids: daftar penawaran sumber (merge 2 penawaran
+    → 1 SO). Semua penawaran divalidasi (pelanggan sama & status layak);
+    penawaran_id (primer) = penawaran PERTAMA daftar; setiap penawaran
+    mendapat baris junction sales_order_penawaran & statusnya dinaikkan.
     """
     try:
         biaya_data = biaya_data or []
@@ -266,30 +276,50 @@ def create_sales_order(
                 d["item_nama"] = item_nama
                 d["item_satuan"] = (d.get("item_satuan") or "").strip() or None
 
-        # === Update #032 — validasi penawaran sumber (bila dikirim) ===
+        # === Update #032/#086 — validasi penawaran sumber (bila dikirim) ===
         # Guard: penawaran harus ada, pelanggan cocok, dan berstatus DRAFT /
         # SELESAI (SELESAI = repeat order; DIREVISI/DIBATALKAN ditolak).
         # Update #033 — penawaran sumber kini BISA dikirim dari form SO
         # ("Pilih Penawaran" / tombol Buat SO di daftar penawaran, yang kini
         # membuka form terisi — bukan lagi membuat SO langsung).
-        _penawaran_sumber = None
-        if penawaran_id is not None:
+        # Update #086 — daftar MULTI-penawaran (merge 2 penawaran → 1 SO):
+        # semua sumber divalidasi; penawaran_id = sumber PRIMER (pertama).
+        _penawaran_sumber_list: list = []
+        _raw_ids: list = []
+        if penawaran_ids:
+            _raw_ids.extend(penawaran_ids)
+        if penawaran_id is not None and penawaran_id not in _raw_ids:
+            # penawaran_id eksplisit di luar daftar → tetap jadi sumber primer
+            _raw_ids.insert(0, penawaran_id)
+        if _raw_ids:
             from app.models.transaksi.penjualan.penawaran import Penawaran
-            _penawaran_sumber = db.query(Penawaran).filter(Penawaran.id == penawaran_id).first()
-            if _penawaran_sumber is None:
-                raise ValueError(f"Penawaran dengan ID {penawaran_id} tidak ditemukan")
-            if _penawaran_sumber.pelanggan_id != pelanggan_id:
-                raise ValueError(
-                    "Penawaran sumber milik pelanggan yang berbeda — pilih "
-                    "penawaran milik pelanggan ini atau hapus pilihannya."
-                )
-            if _penawaran_sumber.status not in ("DRAFT", "DIPROSES", "SELESAI"):
-                raise ValueError(
-                    f"Penawaran {_penawaran_sumber.no_penawaran} berstatus {_penawaran_sumber.status} "
-                    "— tidak bisa dipakai membuat Sales Order"
-                )
+            for _pid in _raw_ids:
+                _p = db.query(Penawaran).filter(Penawaran.id == _pid).first()
+                if _p is None:
+                    raise ValueError(f"Penawaran dengan ID {_pid} tidak ditemukan")
+                if _p.pelanggan_id != pelanggan_id:
+                    raise ValueError(
+                        f"Penawaran {_p.no_penawaran} milik pelanggan yang berbeda — "
+                        "pilih penawaran milik pelanggan ini atau hapus pilihannya."
+                    )
+                if _p.status not in ("DRAFT", "DIPROSES", "SELESAI"):
+                    raise ValueError(
+                        f"Penawaran {_p.no_penawaran} berstatus {_p.status} "
+                        "— tidak bisa dipakai membuat Sales Order"
+                    )
+                if _p not in _penawaran_sumber_list:
+                    _penawaran_sumber_list.append(_p)
+            # Sumber primer = penawaran_id bila dikirim, else sumber pertama.
+            penawaran_id = (
+                penawaran_id
+                if penawaran_id is not None
+                else _penawaran_sumber_list[0].id
+            )
 
         # Hitung sub_total dan total_diskon dari detail
+        # === Update #086 — diskon baris NOMINAL Rp: potongan = diskon apa
+        # adanya (semula line_total × % / 100). Placeholder — nilai final
+        # dihitung refresh_totals di bawah. ===
         sub_total = Decimal("0")
         total_diskon = Decimal("0")
         for d in details_data:
@@ -297,7 +327,7 @@ def create_sales_order(
             qty = safe_int(d.get("qty"))
             diskon = safe_decimal(d.get("diskon"))
             line_total = harga * qty
-            diskon_nilai = line_total * diskon / Decimal("100")
+            diskon_nilai = diskon
             sub_total += line_total
             total_diskon += diskon_nilai
             d["sub_total"] = line_total - diskon_nilai  # Update sub_total per line
@@ -392,16 +422,21 @@ def create_sales_order(
         if pembayaran_termin:
             _create_so_termins(db, so, pembayaran_termin)
 
-        # === Update #033 — penawaran sumber dipakai → status SELESAI ===
+        # === Update #033/#086 — penawaran sumber dipakai → status SELESAI ===
         # Konsisten dengan convert_to_so: pemakaian PERTAMA menaikkan DRAFT/
         # DIPROSES → SELESAI (penawaran tetap bisa dipilih lagi — repeat order;
         # edit selanjutnya harus lewat jalur Revisi agar SO lama tak berubah
         # diam-diam). Sebelum #033 hanya jalur tombol konversi yang menaikkan
         # status; jalur form ("Pilih Penawaran") meninggalkan penawaran tetap
         # DRAFT — inkonsisten dengan daftar (badge "dipakai N× SO").
-        if _penawaran_sumber is not None and _penawaran_sumber.status in ("DRAFT", "DIPROSES"):
-            _penawaran_sumber.status = "SELESAI"
-            db.add(_penawaran_sumber)
+        # Update #086: seluruh penawaran sumber (multi) dinaikkan + baris
+        # junction sales_order_penawaran dibuat untuk masing-masing.
+        from app.models.transaksi.penjualan.sales_order_penawaran import SalesOrderPenawaran
+        for _p in _penawaran_sumber_list:
+            db.add(SalesOrderPenawaran(sales_order_id=so.id, penawaran_id=_p.id))
+            if _p.status in ("DRAFT", "DIPROSES"):
+                _p.status = "SELESAI"
+                db.add(_p)
 
         # Order tidak mengakui pendapatan/piutang atau pembelian/utang.
         db.commit()
@@ -947,7 +982,8 @@ def update_sales_order(
             harga = safe_decimal(d.get("harga"))
             qty = safe_int(d.get("qty"))
             diskon = safe_decimal(d.get("diskon"))
-            d["sub_total"] = harga * qty * (Decimal("1") - diskon / Decimal("100"))
+            # === Update #086 — diskon baris NOMINAL Rp (semula persen). ===
+            d["sub_total"] = harga * qty - diskon
         db_obj.details.clear()
         db.flush()
         for d in details:

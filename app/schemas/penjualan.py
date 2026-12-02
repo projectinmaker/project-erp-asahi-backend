@@ -108,6 +108,8 @@ class SalesOrderDetailBase(BaseSchema):
     item_satuan: str | None = None
     harga: Decimal = Decimal("0")
     qty: int = 0
+    # === Update #086 — diskon baris NOMINAL Rp (semula persen):
+    # sub_total per baris = harga × qty − diskon. ===
     diskon: Optional[Decimal] = Decimal("0")
     sub_total: Decimal = Decimal("0")
     # === Update #042 — field `dp` per-baris DIHAPUS: DP/Pelunasan kini satu
@@ -127,6 +129,19 @@ class SalesOrderDetailResponse(SalesOrderDetailBase):
     satuan: Optional[SatuanSimpleResponse] = None  # Phase B
 
 
+class PenawaranSumberRingkas(BaseSchema):
+    """=== Update #086 — penawaran sumber sebuah SO (merge multi-penawaran). ===
+
+    Dipakai SalesOrderResponse.penawaran_sumber_list: daftar ringkas seluruh
+    penawaran sumber (primer + tambahan) — auto-populate dari model property
+    SalesOrder.penawaran_sumber_list.
+    """
+    id: UUID
+    no_penawaran: str
+    revisi_ke: int = 1
+    grand_total: Decimal = Decimal("0")
+
+
 # ==========================================
 # SALES ORDER
 # ==========================================
@@ -141,6 +156,7 @@ class SalesOrderBase(BaseSchema):
     customer_code: Optional[str] = None
     tanggal_pengiriman: Optional[datetime] = None  # label UI/cetak: "Target Pengiriman"
     alamat_pengiriman: Optional[str] = None
+    # === Update #086 — diskon global NOMINAL Rp (semula persen). ===
     diskon_global: Optional[Decimal] = Decimal("0")
     keterangan: Optional[str] = None
     # === Update #042 — PPN dihapus dari SO (pajak hanya di INVOICE): field
@@ -160,6 +176,12 @@ class SalesOrderCreate(SalesOrderBase):
     # atau tombol konversi): link ke dokumen sumber. Repeat order — satu
     # penawaran boleh dipakai beberapa SO; kosong = SO manual. ===
     penawaran_id: UUID | None = None
+    # === Update #086 — SO dari BEBERAPA penawaran sekaligus (merge 2
+    # penawaran → 1 SO): daftar ID seluruh penawaran sumber. penawaran_id
+    # = sumber PRIMER (penawaran pertama daftar); backend membuat baris
+    # junction sales_order_penawaran untuk tiap sumber & menaikkan status
+    # seluruh penawaran. Kosong = SO manual / satu sumber (penawaran_id). ===
+    penawaran_ids: List[UUID] = []
     # === Update #031 — Pembayaran Termin (field di form SO setelah Diskon):
     # baris-baris nominal saja (mis. 3x pembayaran). Kosong = SO tanpa termin.
     # Update #035 — TERMIN BEBAS: nominal ditentukan user; total TIDAK
@@ -194,6 +216,10 @@ class SalesOrderResponse(SalesOrderBase):
     penawaran_id: Optional[UUID] = None
     penawaran_no: Optional[str] = None
     penawaran_revisi: Optional[int] = None
+    # === Update #086 — daftar SEMUA penawaran sumber (merge multi-
+    # penawaran): [{id, no_penawaran, revisi_ke, grand_total}]. Sumber
+    # tunggal → 1 item (mirror penawaran_id); SO manual → kosong. ===
+    penawaran_sumber_list: List[PenawaranSumberRingkas] = []
     sub_total: Decimal
     total_diskon: Decimal
     # === Update #042 — total_ppn dihapus: SO tidak lagi ber-PPN (PPN hanya
@@ -654,6 +680,8 @@ class PenawaranDetailBase(BaseSchema):
     item_satuan: str | None = None
     harga: Decimal = Decimal("0")
     qty: int = 0
+    # === Update #086 — diskon baris NOMINAL Rp (semula persen):
+    # sub_total per baris = harga × qty − diskon. ===
     diskon: Decimal | None = Decimal("0")
     sub_total: Decimal = Decimal("0")
     satuan_id: UUID | None = None
@@ -697,6 +725,7 @@ class PenawaranBase(BaseSchema):
     # Singkatan customer → segmen nomor SO (SO ASI/<singkatan>/YYYY/NNN).
     customer_code: str | None = None
     mata_uang: str = "IDR"
+    # === Update #086 — diskon global NOMINAL Rp (semula persen). ===
     diskon_global: Decimal | None = Decimal("0")
     # === Update #066 — PPN & PPh23 opsional (mirror Purchase Order): flag
     # dikirim sesuai checkbox form; totalPpn menambah & totalPph23 memotong

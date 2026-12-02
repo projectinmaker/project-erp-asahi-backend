@@ -287,7 +287,10 @@ def export_purchase_order_detail(
     Body = baris detail saat ini di form (create/edit). barangId/satuanId
     di-resolve menjadi kode+nama barang & nama satuan; baris item bebas
     memakai itemNama/itemSatuan. Kolom export: BARANG, SATUAN, QTY, HARGA,
-    DISKON %, SUBTOTAL.
+    DISKON, SUBTOTAL.
+
+    === Update #086 — kolom DISKON kini NOMINAL Rp (semula "DISKON %");
+    subtotal = harga × qty − diskon. ===
     """
     from app.models.master.barang import Barang
     from app.models.master.satuan import Satuan
@@ -308,12 +311,13 @@ def export_purchase_order_detail(
             label = (r.item_nama or "").strip() or "(tanpa nama)"
         satuan = satuan_map.get(r.satuan_id) if r.satuan_id else None
         satuan_label = satuan.nama if satuan else ((r.item_satuan or "").strip() or "")
-        diskon_pct = float(r.diskon or 0)
-        sub_total = float(r.harga or 0) * r.qty * (1 - diskon_pct / 100)
-        data_rows.append([label, satuan_label, r.qty, float(r.harga or 0), diskon_pct, sub_total])
+        # Update #086 — diskon nominal Rp; subtotal = harga × qty − diskon.
+        diskon_nominal = float(r.diskon or 0)
+        sub_total = float(r.harga or 0) * r.qty - diskon_nominal
+        data_rows.append([label, satuan_label, r.qty, float(r.harga or 0), diskon_nominal, sub_total])
 
     wb = workbook_from_rows(
-        ["BARANG", "SATUAN", "QTY", "HARGA", "DISKON %", "SUBTOTAL"],
+        ["BARANG", "SATUAN", "QTY", "HARGA", "DISKON", "SUBTOTAL"],
         data_rows,
         sheet="Data",
         number_columns={2},
@@ -466,23 +470,27 @@ def get_purchase_order_tersedia(
 
     # === Update #065 — sisa NILAI tagihan per PO (hanya untuk=invoice):
     # estimasi nilai yang masih bisa difakturkan = Σ per baris PO
-    # (qty − terfaktur, min 0) × harga × (1 − diskon%). Dipakai dropdown PO
-    # di form Invoice Pembelian untuk label "sisa Rp …" — memperjelas bahwa
-    # PO boleh difakturkan BERKALI-KALI (potong sebagian qty per faktur):
-    # PO tetap tampil selama masih ada baris belum terfaktur penuh, dan
-    # hilang setelah seluruh qty terfaktur (visibility tetap berbasis sisa
-    # qty #063 — tidak berubah; sisaNilai murni informasi). Mode lain → null. ===
+    # (qty − terfaktur, min 0) × harga satuan neto. === Update #086 — diskon
+    # line PO NOMINAL: harga satuan neto = (harga × qty − diskon) / qty
+    # (semula harga × (1 − diskon%)). Dipakai dropdown PO di form Invoice
+    # Pembelian untuk label "sisa Rp …" — memperjelas bahwa PO boleh
+    # difakturkan BERKALI-KALI (potong sebagian qty per faktur): PO tetap
+    # tampil selama masih ada baris belum terfaktur penuh, dan hilang
+    # setelah seluruh qty terfaktur (visibility tetap berbasis sisa qty
+    # #063 — tidak berubah; sisaNilai murni informasi). Mode lain → null. ===
     sisa_nilai_map: dict = {}
     if untuk == "invoice" and rows:
         po_ids = [r.id for r in rows]
+        sisa_qty = func.greatest(PurchaseOrderDetail.qty - func.coalesce(terfaktur_sq.c.terfaktur, 0), 0)
+        neto_satuan = (
+            func.coalesce(PurchaseOrderDetail.harga, 0)
+            - func.coalesce(PurchaseOrderDetail.diskon, 0)
+            / func.nullif(PurchaseOrderDetail.qty, 0)
+        )
         sisa_rows = (
             db.query(
                 PurchaseOrderDetail.purchase_order_id.label("po_id"),
-                func.sum(
-                    func.greatest(PurchaseOrderDetail.qty - func.coalesce(terfaktur_sq.c.terfaktur, 0), 0)
-                    * PurchaseOrderDetail.harga
-                    * (1 - func.coalesce(PurchaseOrderDetail.diskon, 0) / 100)
-                ).label("sisa_nilai"),
+                func.sum(sisa_qty * neto_satuan).label("sisa_nilai"),
             )
             .outerjoin(terfaktur_sq, terfaktur_sq.c.pod_id == PurchaseOrderDetail.id)
             .filter(PurchaseOrderDetail.purchase_order_id.in_(po_ids))

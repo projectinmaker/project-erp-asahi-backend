@@ -323,6 +323,10 @@ def create_sales_order(
             # === Update #032 — link penawaran sumber ("Pilih Penawaran" di
             # form SO; repeat order — satu penawaran boleh dipakai banyak SO) ===
             penawaran_id=data_in.penawaran_id,
+            # === Update #086 — BEBERAPA penawaran sumber (merge 2 penawaran
+            # → 1 SO): daftar lengkap sumber; status seluruh penawaran
+            # dinaikkan & junction dibuat per sumber. ===
+            penawaran_ids=list(data_in.penawaran_ids or []),
         )
         # === Update #071 — SO final mengikuti konfigurasi persetujuan
         # (Preferensi ▸ Persetujuan); jenis sales_order belum diekspos
@@ -1387,9 +1391,12 @@ def get_penawaran_untuk_so(
         # SO aktif = status apa pun kecuali DIBATALKAN (DRAFT/DIPROSES/SELESAI
         # semua dianggap "memakai" penawaran — relationship sudah ter-load
         # via selectinload di service).
+        # === Update #086 — junction-aware: memperhitungkan pemakaian via
+        # merge penawaran (sumber non-primer) — pakai helper model yang
+        # menggabungkan so_links + sales_orders (legacy FK). ===
         return any(
             getattr(so.status, "value", so.status) != "DIBATALKAN"
-            for so in (p.sales_orders or [])
+            for so in (p._so_pemakai_aktif or [])
         )
 
     return [
@@ -1441,7 +1448,11 @@ def create_penawaran(
     db: Session = Depends(get_current_db),
     current_user: Pengguna = Depends(get_current_user),
 ):
-    """Buat Penawaran baru (tanpa jurnal, tanpa workflow — status DRAFT)."""
+    """Buat Penawaran baru (tanpa jurnal, tanpa workflow).
+
+    === Update #086 — status langsung SELESAI (FINAL): bisa langsung
+    direvisi / dibuatkan SO; perubahan isi lewat jalur Revisi. ===
+    """
     try:
         details_data = [d.model_dump() for d in data_in.details]
         biaya_data = [b.model_dump() for b in data_in.biaya_tambahan]
@@ -1534,12 +1545,13 @@ def revisi_penawaran(
     db: Session = Depends(get_current_db),
     current_user: Pengguna = Depends(get_current_user),
 ):
-    """Buat dokumen REVISI penawaran — Update #032.
+    """Buat dokumen REVISI penawaran — Update #032 (revisi #086).
 
-    - Guard: hanya penawaran berstatus SELESAI (sudah dipakai/final).
-      DRAFT cukup diedit langsung; DIREVISI/DIBATALKAN ditolak.
+    - Guard: hanya penawaran berstatus SELESAI (final). DRAFT (legacy
+      pra-#086) cukup diedit langsung; DIREVISI/DIBATALKAN ditolak.
     - Dokumen BARU dibuat: No Quotation SAMA + "Rev. N" (revisi_ke+1),
-      status DRAFT (bisa diedit), isi disalin utuh dari dokumen asal.
+      status === Update #086 — SELESAI (final, mirror create) ===, isi
+      disalin utuh dari dokumen asal.
     - Dokumen asal berubah jadi DIREVISI (terkunci — tidak bisa dipakai
       buat SO / diedit; jejak harga lama utuh untuk audit).
     """

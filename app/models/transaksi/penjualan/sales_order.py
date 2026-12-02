@@ -36,7 +36,9 @@ class SalesOrder(BaseModel, BaseMixin):
     tanggal_pengiriman = Column(DateTime(timezone=True), nullable=True)  # label UI/cetak: "Target Pengiriman"
     pelanggan_id = Column(UUID(as_uuid=True), ForeignKey("pelanggan.id"), nullable=False)
     alamat_pengiriman = Column(Text, nullable=True)
-    diskon_global = Column(Numeric(5, 2), default=0, nullable=True)
+    # === Update #086 — diskon_global NOMINAL Rp (semula persen Numeric(5,2);
+    #     dilebarkan 18,2 + backfill nilai oleh migrasi cp0000000044). ===
+    diskon_global = Column(Numeric(18, 2), default=0, nullable=True)
     # === Update #042 — PPN dihapus dari SO: pajak hanya dihitung/diterapkan di
     #     INVOICE. Kolom `ppn` & `total_ppn` di-drop (grand total SO kini =
     #     subtotal − diskon + biaya, tanpa PPN; migrasi cp0000000030). ===
@@ -75,6 +77,10 @@ class SalesOrder(BaseModel, BaseMixin):
     # dengan "Pilih Penawaran"). Satu penawaran boleh menaut BANYAK SO
     # (repeat order) — link dipakai untuk counter pemakaian penawaran dan
     # menjaga integritas hapus. NULL = SO manual tanpa sumber penawaran.
+    # === Update #086 — kolom ini kini = SUMBER PRIMER (penawaran pertama
+    # yang dipilih di form). Bila SO dibuat dari BEBERAPA penawaran (merge
+    # 2 penawaran → 1 SO), daftar LENGKAP sumber ada di penawaran_links
+    # (junction sales_order_penawaran). ===
     penawaran_id = Column(
         UUID(as_uuid=True), ForeignKey("penawaran.id", ondelete="SET NULL"),
         nullable=True, index=True,
@@ -90,6 +96,13 @@ class SalesOrder(BaseModel, BaseMixin):
     pengiriman = relationship("PengirimanBarang", back_populates="sales_order")
     # Update #032 — penawaran sumber (repeat order: satu penawaran → banyak SO).
     penawaran = relationship("Penawaran", back_populates="sales_orders")
+    # === Update #086 — SEMUA penawaran sumber (merge 2 penawaran → 1 SO):
+    # junction sales_order_penawaran; baris pertama selalu = sumber primer
+    # (mirror kolom penawaran_id). ===
+    penawaran_links = relationship(
+        "SalesOrderPenawaran", back_populates="sales_order",
+        cascade="all, delete-orphan",
+    )
     # === Update #031 — termin pembayaran (baris nominal; dibayar via Penerimaan
     # jenis TERMIN_SO). Urutan baris mengikuti urutan input. ===
     termin_pembayaran = relationship(
@@ -118,6 +131,27 @@ class SalesOrder(BaseModel, BaseMixin):
     @property
     def penawaran_revisi(self):
         return (self.penawaran.revisi_ke or 1) if self.penawaran is not None else None
+
+    # === Update #086 — daftar SEMUA penawaran sumber (SO multi-penawaran). ===
+    @property
+    def penawaran_sumber_list(self) -> list:
+        """Ringkas [{id, no_penawaran, revisi_ke, grand_total}] seluruh
+        penawaran sumber (primer + tambahan) — dipakai response SO & info
+        "Dari Penawaran A, B" di UI/cetakan."""
+        hasil: list = []
+        seen: set = set()
+        for link in self.penawaran_links or []:
+            p = getattr(link, "penawaran", None)
+            if p is None or p.id in seen:
+                continue
+            seen.add(p.id)
+            hasil.append({
+                "id": p.id,
+                "no_penawaran": p.no_penawaran,
+                "revisi_ke": p.revisi_ke or 1,
+                "grand_total": p.grand_total or 0,
+            })
+        return hasil
 
     @property
     def pelanggan_nama(self):

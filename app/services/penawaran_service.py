@@ -49,6 +49,7 @@ from app.models.master.pelanggan import Pelanggan
 from app.models.master.penawaran_katalog import PenawaranKatalogItem
 from app.models.transaksi.penjualan.penawaran import Penawaran
 from app.models.transaksi.penjualan.sales_order import SalesOrder
+from app.models.transaksi.penjualan.sales_order_penawaran import SalesOrderPenawaran
 from app.models.transaksi.transaksi_biaya import TransaksiBiaya
 from app.services.accounting_control import atomic_accounting_write, accounting_lock
 from app.services.decimal_utils import safe_decimal, safe_int
@@ -61,8 +62,9 @@ from app.utils.nomor_dokumen import (
 
 
 def _hitung_sub_total_line(harga: Decimal, qty: int, diskon: Decimal) -> Decimal:
-    """sub_total per baris = harga * qty * (100 - diskon%) / 100 (mirror SO)."""
-    return harga * qty * (Decimal("100") - diskon) / Decimal("100")
+    """=== Update #086 — sub_total per baris = harga * qty − diskon NOMINAL
+    (semula: harga * qty * (100 − diskon%) / 100). Mirror SO. ==="""
+    return harga * qty - (diskon or Decimal("0"))
 
 
 def _normalize_details(details_data: list) -> None:
@@ -246,6 +248,8 @@ def get_penawaran_list(
 
     Update #032: selectinload sales_orders (counter "dipakai N× SO" di
     response tanpa N+1 query).
+    Update #086: tambah selectinload so_links (junction — SO pemakai dari
+    merge penawaran ikut terhitung di counter/sisa).
     """
     query = db.query(Penawaran).options(
         joinedload(Penawaran.pelanggan),
@@ -256,6 +260,8 @@ def get_penawaran_list(
         joinedload(Penawaran.biaya_tambahan),
         # Update #032 — repeat order counter
         selectinload(Penawaran.sales_orders),
+        # Update #086 — junction so_links (SO pemakai hasil merge penawaran)
+        selectinload(Penawaran.so_links).joinedload(SalesOrderPenawaran.sales_order),
     )
 
     if search:
@@ -291,6 +297,8 @@ def get_penawaran_by_id(db: Session, penawaran_id: UUID) -> Penawaran | None:
             joinedload(Penawaran.biaya_tambahan),
             # Update #032 — repeat order counter
             selectinload(Penawaran.sales_orders),
+            # Update #086 — junction so_links (SO pemakai hasil merge penawaran)
+            selectinload(Penawaran.so_links).joinedload(SalesOrderPenawaran.sales_order),
         )
         .filter(Penawaran.id == penawaran_id)
         .first()
@@ -330,11 +338,13 @@ def create_penawaran(
       reset tahunan; bulan/tahun dari input user, default tanggal dokumen).
     - Singkatan customer TERKUNCI dari master pelanggan (payload customer_code
       diabaikan — field di form read-only).
-    - sub_total per baris = harga * qty * (100 - diskon%) / 100
+    - sub_total per baris = harga * qty − diskon nominal (Update #086)
     - Totals header via refresh_totals (pola identik create_sales_order).
     - Baris boleh item master (barang_id) ATAU item bebas (item_nama —
       tersimpan ke katalog penawaran, tidak menyentuh master data).
-    - TANPA jurnal, TANPA workflow (status DRAFT).
+    - === Update #086 — TANPA jurnal/workflow; status langsung SELESAI
+      (FINAL): bisa langsung direvisi / dibuatkan SO; perubahan isi lewat
+      tombol Revisi. ===
     """
     try:
         biaya_data = biaya_data or []
@@ -382,7 +392,9 @@ def create_penawaran(
             ppn_applicable=ppn_applicable,
             pph23=pph23,
             pph23_applicable=pph23_applicable,
-            status="DRAFT",
+            # === Update #086 — langsung FINAL (SELESAI), bukan DRAFT: dokumen
+            # dianggap selesai saat disusun; revisi lewat tombol Revisi. ===
+            status="SELESAI",
             created_by=created_by,
         )
         db.add(penawaran)
@@ -692,20 +704,21 @@ def convert_to_so(db: Session, penawaran_id: UUID, user):
 
 @atomic_accounting_write
 def create_revisi(db: Session, penawaran_id: UUID, user) -> Penawaran:
-    """Buat dokumen REVISI penawaran — Update #032.
+    """Buat dokumen REVISI penawaran — Update #032 (revisi #086).
 
-    Penawaran SELESAI (sudah dipakai / final) direvisi menjadi dokumen BARU:
+    Penawaran SELESAI (final) direvisi menjadi dokumen BARU:
     - no_penawaran SAMA (nomor tidak berubah — revisi_ke+1, tampil "Rev. N").
     - Semua header + detail (barang master & item bebas) + biaya tambahan
-      disalin utuh; status DRAFT → bisa diedit seperti penawaran baru
+      disalin utuh; status === Update #086 — SELESAI (final) sama seperti
+      penawaran baru, langsung bisa direvisi lagi / dibuatkan SO ===
       (pelanggan & No Quotation tetap terkunci — bagian dari nomor).
     - Dokumen ASAL berubah jadi DIREVISI: terkunci (tidak bisa dipakai buat
       SO / diedit / direvisi lagi) — jejak harga lama tetap utuh untuk audit.
     - SO-SO yang sudah dibuat dari dokumen asal TIDAK berubah (mereka memakai
       snapshot data saat konversi; link penawaran_id tetap menunjuk asal).
 
-    Guard: hanya status SELESAI. DRAFT cukup diedit langsung; DIREVISI/DIBATALKAN
-    tidak bisa direvisi.
+    Guard: hanya status SELESAI. DRAFT (legacy pra-#086) cukup diedit
+    langsung; DIREVISI/DIBATALKAN tidak bisa direvisi.
     """
     penawaran = get_penawaran_by_id(db, penawaran_id)
     if penawaran is None:
@@ -739,7 +752,8 @@ def create_revisi(db: Session, penawaran_id: UUID, user) -> Penawaran:
         total_diskon=penawaran.total_diskon,
         total_biaya_tambahan=penawaran.total_biaya_tambahan,
         grand_total=penawaran.grand_total,
-        status="DRAFT",
+        # === Update #086 — hasil revisi juga langsung FINAL (mirror create). ===
+        status="SELESAI",
         created_by=getattr(user, "id", None) or penawaran.created_by,
     )
     db.add(baru)
@@ -792,12 +806,16 @@ def get_penawaran_untuk_so(
 
     Hanya status DRAFT / SELESAI (SELESAI tetap ditawarkan — repeat order).
     DIREVISI & DIBATALKAN tidak muncul. Diurutkan terbaru dulu.
+    Update #086: muat so_links (junction) supaya filter "sudah terpakai"
+    (#077) memperhitungkan pemakaian via merge penawaran.
     """
     query = (
         db.query(Penawaran)
         .options(
             joinedload(Penawaran.pelanggan),
             selectinload(Penawaran.sales_orders),
+            # Update #086 — junction so_links (SO pemakai hasil merge)
+            selectinload(Penawaran.so_links).joinedload(SalesOrderPenawaran.sales_order),
             selectinload(Penawaran.details),
         )
         .filter(Penawaran.status.in_(("DRAFT", "SELESAI")))

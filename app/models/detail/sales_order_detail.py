@@ -20,7 +20,10 @@ class SalesOrderDetail(BaseModel, BaseMixin):
     item_satuan = Column(String(50), nullable=True)
     harga = Column(Numeric(18, 2), default=0, nullable=False)
     qty = Column(Integer, default=0, nullable=False)
-    diskon = Column(Numeric(5, 2), default=0, nullable=True)
+    # === Update #086 — diskon baris NOMINAL Rp (semula persen; dilebarkan
+    #     5,2 → 18,2 + backfill oleh migrasi cp0000000044). Subtotal baris
+    #     = harga × qty − diskon. ===
+    diskon = Column(Numeric(18, 2), default=0, nullable=True)
     sub_total = Column(Numeric(18, 2), default=0, nullable=False)
     # === Update #042 — kolom `dp` per-baris DI-DROP: DP/Pelunasan kini satu
     #     field header invoice (sales_invoice.dp_pelunasan) dengan distribusi

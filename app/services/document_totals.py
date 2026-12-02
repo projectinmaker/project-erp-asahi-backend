@@ -79,20 +79,34 @@ def _pph23_per_item_po(obj, base, pph23_applied):
     ``obj.pph23_applicable`` aktif). Tidak ada pemotongan ganda — tarif
     dokumen hanya mengenai baris yang tidak ber-flag.
 
-    Dasar pajak per baris = nilai neto baris (harga × qty − diskon baris)
-    setelah diskon global proporsional (Σ baris = dasar pajak dokumen).
+    === Update #086 — diskon NOMINAL: dasar pajak per baris = nilai neto
+    baris (harga × qty − diskon nominal baris) setelah porsi diskon global
+    nominal (dialokasikan proporsional thd neto baris; Σ baris = dasar pajak
+    dokumen). ===
     """
-    global_pct = amount(getattr(obj, 'diskon_global', 0))
+    global_nominal = amount(getattr(obj, 'diskon_global', 0))
+    rows = list(obj.details)
+    netos = []
+    total_neto = ZERO
+    for row in rows:
+        gross = money(amount(row.harga) * row.qty)
+        cut = money(amount(getattr(row, 'diskon', 0)))
+        neto = gross - cut
+        netos.append(neto)
+        total_neto += neto
+    # Alokasikan diskon global nominal proporsional atas neto baris
+    # (mirror rumus lama persen: neto × (100 − global%)/100).
+    row_bases = []
+    for neto in netos:
+        if global_nominal > 0 and total_neto > 0:
+            potongan = money(global_nominal * neto / total_neto)
+        else:
+            potongan = ZERO
+        row_base = neto - potongan
+        row_bases.append((row_base, row))
     total = ZERO
     ada_flag = False
-    row_bases = []
-    for row in obj.details:
-        gross = money(amount(row.harga) * row.qty)
-        pct = amount(getattr(row, 'diskon', 0))
-        cut = money(gross * pct / 100)
-        neto = gross - cut
-        row_base = money(neto * (Decimal('100') - global_pct) / Decimal('100'))
-        row_bases.append((row_base, row))
+    for _row_base, row in row_bases:
         if getattr(row, 'pph23_applicable', False):
             ada_flag = True
     if not getattr(obj, 'pph23_applicable', False) and not ada_flag:
@@ -129,38 +143,64 @@ def refresh_totals(obj):
             return
         subtotal = ZERO
         discount = ZERO
+        # === Update #086 — DUA semantik diskon: ===
+        # - Dokumen in-scope #086 (penawaran, sales_order, purchase_order,
+        #   purchase_invoice): diskon baris & global = NOMINAL Rp (input
+        #   harga, bukan persen — request user #086).
+        # - Dokumen lain (sales_invoice, sales_retur, purchase_retur): tetap
+        #   PERSEN — form & data retur/invoice tidak berubah (di luar cakupan).
+        nominal_docs = name in ('penawaran', 'sales_order', 'purchase_order', 'purchase_invoice')
         for row in obj.details:
             if strict and row.qty <= 0:
                 raise ValueError('Kuantitas harus lebih dari nol')
             gross = money(amount(row.harga) * row.qty)
-            pct = amount(getattr(row, 'diskon', 0))
-            if pct > 100:
-                raise ValueError('Diskon harus antara 0 dan 100 persen')
-            cut = money(gross * pct / 100)
+            if nominal_docs:
+                # Nominal: potongan = nilai Rp langsung. Guard: tidak boleh
+                # melebihi nilai bruto baris.
+                cut = money(amount(getattr(row, 'diskon', 0)))
+                if cut > gross:
+                    raise ValueError(
+                        'Diskon baris tidak boleh melebihi nilai baris (harga × qty)'
+                    )
+            else:
+                pct = amount(getattr(row, 'diskon', 0))
+                if pct > 100:
+                    raise ValueError('Diskon harus antara 0 dan 100 persen')
+                cut = money(gross * pct / 100)
             row.sub_total = gross - cut
             subtotal += gross
             discount += cut
-        global_pct = amount(getattr(obj, 'diskon_global', 0))
+        tax_pct = amount(obj.ppn) if hasattr(obj, 'ppn') else ZERO
         # === Update #042 — PPN kondisional: sales_order & penawaran tidak
         # punya kolom ppn lagi (PPN hanya di invoice; purchase_order/invoice/
         # retur tetap). total_ppn hanya di-set bila kolomnya ada. ===
-        tax_pct = amount(obj.ppn) if hasattr(obj, 'ppn') else ZERO
         # === Update ASAHI — PPh23/PPN opsional (PO & Sales Invoice) ===
         # Flag dipilih saat input: boleh keduanya, salah satu, atau tidak
         # sama sekali. PPN off → total_ppn dipaksa 0; PPh23 on → total_pph23
         # dihitung dan memotong grand_total.
         pph23_pct = amount(getattr(obj, 'pph23', 0))
-        if global_pct > 100 or tax_pct > 100 or pph23_pct > 100:
-            raise ValueError('Diskon global, PPN, dan PPh23 harus antara 0 dan 100 persen')
+        if tax_pct > 100 or pph23_pct > 100:
+            raise ValueError('PPN dan PPh23 harus antara 0 dan 100 persen')
         ppn_applied = tax_pct if getattr(obj, 'ppn_applicable', True) else ZERO
         # AUD-12 (update #05): retur TIDAK menghitung ulang total_pph23 — nilai
         # diderivasi & di-cap dari invoice sumber (settlement_service.apply_retur_pph23);
         # refresh hanya memakai nilai tersimpan agar grand tetap NET konsisten.
         is_retur = name in ('sales_retur', 'purchase_retur')
         pph23_applied = ZERO if is_retur else (pph23_pct if getattr(obj, 'pph23_applicable', False) else ZERO)
-        # Diskon global diterapkan setelah diskon baris (sama seperti invoice):
-        # base = (gross - diskon baris) * (1 - diskon global %)
-        discount += money((subtotal - discount) * global_pct / 100)
+        # === Update #086 — diskon global: nominal (in-scope) vs persen (lain). ===
+        if nominal_docs:
+            # Nominal Rp: ditambahkan langsung ke total diskon (additif);
+            # guard: total diskon tidak boleh melebihi subtotal bruto.
+            discount += money(amount(getattr(obj, 'diskon_global', 0)))
+            if discount > subtotal:
+                raise ValueError('Total diskon tidak boleh melebihi subtotal')
+        else:
+            # Persen (rumus lama): diterapkan setelah diskon baris —
+            # base = (gross - diskon baris) * (1 - diskon global %).
+            global_pct = amount(getattr(obj, 'diskon_global', 0))
+            if global_pct > 100:
+                raise ValueError('Diskon global harus antara 0 dan 100 persen')
+            discount += money((subtotal - discount) * global_pct / 100)
         base = subtotal - discount
         fees = sum((money(amount(r.jumlah)) for r in getattr(obj, 'biaya_tambahan', []) or []), ZERO)
         obj.sub_total = subtotal
