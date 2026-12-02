@@ -528,6 +528,19 @@ def create_purchase_order(
         # Order tidak mengakui pendapatan/piutang atau pembelian/utang.
         db.commit()
         db.refresh(po)
+
+        # === Update #085 — sinkron status ROP (auto SELESAI/PROSES) bila PO
+        # ini memuat baris dari ROP: cakupan belanja berubah saat PO dibuat
+        # (termasuk PO DRAFT — Opsi A: semua PO non-BATAL dihitung). ===
+        _rop_item_ids = [d.get("rop_item_id") for d in details_data if d.get("rop_item_id")]
+        if _rop_item_ids:
+            try:
+                from app.services.produksi_service import sync_rop_status_from_po_changes
+                sync_rop_status_from_po_changes(db, _rop_item_ids)
+            except Exception as exc:  # pragma: no cover — PO tetap sukses
+                db.rollback()
+                logger.warning(f"[#085] Gagal sinkron status ROP setelah buat PO {no_pesanan}: {exc}")
+
         logger.info(f"PurchaseOrder created: {no_pesanan} | grand_total={grand_total}")
         return po
 
@@ -636,6 +649,17 @@ def update_purchase_order(
     if details is not None:
         _assert_po_details_replaceable(db, db_obj)
         _validate_po_detail_refs(db, details)
+        # === Update #085 — capture baris ROP LAMA sebelum replace (baris baru
+        # dapat id baru; cakupan PO item lama hilang → ROP mungkin kembali
+        # PROSES; item lama yang tetap dikirim tetap ter-hitung). ===
+        old_rop_item_ids = [
+            rid for (rid,) in db.query(PurchaseOrderDetail.rop_item_id)
+            .filter(
+                PurchaseOrderDetail.purchase_order_id == db_obj.id,
+                PurchaseOrderDetail.rop_item_id.isnot(None),
+            )
+            .all()
+        ]
         db_obj.details.clear()
         db.flush()
         for d in details:
@@ -676,6 +700,21 @@ def update_purchase_order(
     db.add(db_obj)
     db.commit()
     db.refresh(db_obj)
+
+    # === Update #085 — sinkron status ROP setelah edit PO (baris ROP bisa
+    # ditambah/dikurang/di-qty-ubah → cakupan belanja berubah). ===
+    _sync_ids = set(old_rop_item_ids) if details is not None else set()
+    if details is not None:
+        _sync_ids |= {d.get("rop_item_id") for d in details if d.get("rop_item_id")}
+    _sync_ids.discard(None)
+    if _sync_ids:
+        try:
+            from app.services.produksi_service import sync_rop_status_from_po_changes
+            sync_rop_status_from_po_changes(db, list(_sync_ids))
+            db.refresh(db_obj)
+        except Exception as exc:  # pragma: no cover — update PO tetap sukses
+            db.rollback()
+            logger.warning(f"[#085] Gagal sinkron status ROP setelah edit PO {db_obj.no_pesanan}: {exc}")
     return db_obj
 
 
@@ -690,6 +729,26 @@ def cancel_purchase_order(db: Session, db_obj: PurchaseOrder, user_id: Optional[
     db.add(db_obj)
     db.commit()
     db.refresh(db_obj)
+
+    # === Update #085 — PO dibatalkan → item ROP yang dibelanjakan PO ini
+    # kembali "belum dibelanjakan" → ROP terkait mungkin turun SELESAI →
+    # PROSES (sinkron). ===
+    _rop_item_ids = [
+        rid for (rid,) in db.query(PurchaseOrderDetail.rop_item_id)
+        .filter(
+            PurchaseOrderDetail.purchase_order_id == db_obj.id,
+            PurchaseOrderDetail.rop_item_id.isnot(None),
+        )
+        .all()
+    ]
+    if _rop_item_ids:
+        try:
+            from app.services.produksi_service import sync_rop_status_from_po_changes
+            sync_rop_status_from_po_changes(db, _rop_item_ids)
+        except Exception as exc:  # pragma: no cover
+            db.rollback()
+            logger.warning(f"[#085] Gagal sinkron status ROP setelah batalkan PO {db_obj.no_pesanan}: {exc}")
+
     logger.info(f"PurchaseOrder cancelled: {db_obj.no_pesanan}")
     return db_obj
 
@@ -816,8 +875,13 @@ def get_rop_item_belanja_list(
     need_purchase: bool = False,
     limit: int = 500,
 ) -> List[Dict[str, Any]]:
-    """Daftar seluruh item ROP berstatus DIBUAT — kolam belanja PIC
-    Pembelian (menu Pembelian → Detail ROP, di atas Pesanan).
+    """Daftar seluruh item ROP terbit — kolam belanja PIC Pembelian
+    (menu Pembelian → Detail ROP, di atas Pesanan).
+
+    Update #085 — pool kini mencakup ROP PROSES + SELESAI + legacy DIBUAT
+    (alur baru: terbitkan → PROSES → SELESAI otomatis saat semua item
+    dibelanjakan; baris selesai tetap tampil untuk jejak — filter
+    ``need_purchase=True`` menyembunyikan yang sudah tidak perlu beli).
 
     - Satu baris = satu item ROP (tidak digabung antar ROP supaya jejak
       ROP/SO per baris jelas; 4 ROP × 10 item = 40 baris).
@@ -835,7 +899,13 @@ def get_rop_item_belanja_list(
             joinedload(RequestOrderPartItem.supplier),
             joinedload(RequestOrderPartItem.request_order_part).joinedload(RequestOrderPart.sales_order),
         )
-        .filter(RequestOrderPart.status == StatusRequestOrderPart.DIBUAT)
+        .filter(
+            RequestOrderPart.status.in_([
+                StatusRequestOrderPart.DIBUAT,
+                StatusRequestOrderPart.PROSES,
+                StatusRequestOrderPart.SELESAI,
+            ])
+        )
     )
     if search:
         like = f"%{search}%"
@@ -1011,14 +1081,20 @@ def create_po_draft_from_rop_items(
         )
         .filter(
             RequestOrderPartItem.id.in_(item_ids),
-            RequestOrderPart.status == StatusRequestOrderPart.DIBUAT,
+            # === Update #085 — item ROP terbit (PROSES/SELESAI/legacy
+            # DIBUAT) boleh dibelanjakan jadi PO draft. ===
+            RequestOrderPart.status.in_([
+                StatusRequestOrderPart.DIBUAT,
+                StatusRequestOrderPart.PROSES,
+                StatusRequestOrderPart.SELESAI,
+            ]),
         )
         .all()
     )
     found_ids = {r.id for r in rows}
     if len(found_ids) != len(set(item_ids)):
         raise ValueError(
-            "Ada item yang bukan bagian ROP berstatus DIBUAT (mungkin masih DRAFT atau sudah dihapus) — muat ulang daftar Detail ROP"
+            "Ada item yang bukan bagian ROP terbit (mungkin masih DRAFT atau sudah dihapus) — muat ulang daftar Detail ROP"
         )
 
     # Urutkan baris PO: ROP terlama dulu lalu no baris (kronologis & rapi).

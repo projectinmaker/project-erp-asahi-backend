@@ -55,6 +55,11 @@ def accounting_lock(db):
 _UPDATE_POSTED_SAFE = {
     ('app.services.pembelian_service', 'update_penerimaan'),
     ('app.services.kas_bank_service', 'update_pembayaran_nominal'),
+    # === Update #085 — update ROP memvalidasi sendiri statusnya: hanya
+    # DRAFT/PROSES yang boleh diedit (SELESAI/legacy DIBUAT terkunci dengan
+    # pesan spesifik ROP); guard require_unposted generik dilewati agar
+    # dokumen PROSES (status baru) tetap bisa diedit semua user Produksi. ===
+    ('app.services.produksi_service', 'update_request_order_part'),
 }
 
 

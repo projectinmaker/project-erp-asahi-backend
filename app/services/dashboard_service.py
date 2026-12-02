@@ -403,17 +403,19 @@ def get_production_widget(db: Session, limit_terbaru: int = 5) -> Dict:
     """Ringkasan Request Order Part untuk widget Produksi (#018).
 
     Dipanggil endpoint /dashboard/summary hanya bila user memiliki
-    production.request_order_part.view. Status ROP: DRAFT (masih disusun)
-    dan DIBUAT (final — hasil tombol "Buat ROP"); cancel = hard delete
-    sehingga tidak ada status lain.
+    production.request_order_part.view. Status ROP (update #085): DRAFT
+    (masih disusun), PROSES (diterbitkan, menunggu item dibelanjakan PO),
+    SELESAI (semua item dibelanjakan — otomatis); DIBUAT = legacy pra-#085,
+    DIHITUNG SEBAGAI SELESAI tanpa mengubah data (jawaban user #085).
 
     Return:
         {
             "total_rop": 12,
             "draft": 3,
-            "dibuat": 9,
+            "proses": 6,
+            "selesai": 3,          # termasuk legacy DIBUAT
             "total_part": 87,        # jumlah baris part semua ROP
-            "terbaru": [ {id, no_rop, tanggal, project_name, model,
+            "terbaru": [ {id, no_rop, rev, tanggal, project_name, model,
                           status, total_item}, ... max 5 ]
         }
     """
@@ -434,7 +436,12 @@ def get_production_widget(db: Session, limit_terbaru: int = 5) -> Dict:
     )
     by_status = {_status_val(s): int(c or 0) for s, c in rows}
     draft = by_status.get(StatusRequestOrderPart.DRAFT.value, 0)
-    dibuat = by_status.get(StatusRequestOrderPart.DIBUAT.value, 0)
+    proses = by_status.get(StatusRequestOrderPart.PROSES.value, 0)
+    # SELESAI + legacy DIBUAT (dianggap selesai — tanpa migrasi data, #085).
+    selesai = (
+        by_status.get(StatusRequestOrderPart.SELESAI.value, 0)
+        + by_status.get(StatusRequestOrderPart.DIBUAT.value, 0)
+    )
 
     total_part = int(
         db.query(func.count(RequestOrderPartItem.id)).scalar() or 0
@@ -462,18 +469,23 @@ def get_production_widget(db: Session, limit_terbaru: int = 5) -> Dict:
         counts = {rid: int(c or 0) for rid, c in count_rows}
 
     return {
-        "total_rop": draft + dibuat,
+        "total_rop": draft + proses + selesai,
         "draft": draft,
-        "dibuat": dibuat,
+        "proses": proses,
+        "selesai": selesai,
         "total_part": total_part,
         "terbaru": [
             {
                 "id": str(r.id),
                 "no_rop": r.no_rop,
+                "rev": int(getattr(r, "rev", 0) or 0),
                 "tanggal": r.tanggal.isoformat() if r.tanggal else None,
                 "project_name": r.project_name or "",
                 "model": r.model,
-                "status": _status_val(r.status),
+                # DIBUAT (legacy) dinormalisasi SELESAI di tampilan (#085).
+                "status": (
+                    "SELESAI" if _status_val(r.status) == "DIBUAT" else _status_val(r.status)
+                ),
                 "total_item": counts.get(r.id, 0),
             }
             for r in terbaru_rows

@@ -121,6 +121,7 @@ class ProduksiRopTerbaruItem(BaseSchema):
     """ROP terbaru untuk widget Produksi."""
     id: str
     no_rop: str
+    rev: int = 0
     tanggal: Optional[str] = None
     project_name: str = ""
     model: Optional[str] = None
@@ -129,14 +130,16 @@ class ProduksiRopTerbaruItem(BaseSchema):
 
 
 class ProduksiWidget(BaseSchema):
-    """Ringkasan Request Order Part (modul Produksi) — #018.
+    """Ringkasan Request Order Part (modul Produksi) — #018; status #085.
 
     Ditampilkan bila user punya production.request_order_part.view
     (role Staf Engineering, Manajer Keuangan, Viewer Management, dll.).
+    Update #085: draft/proses/selesai (selesai termasuk legacy DIBUAT).
     """
     total_rop: int = 0
     draft: int = 0
-    dibuat: int = 0
+    proses: int = 0
+    selesai: int = 0
     total_part: int = 0
     terbaru: List[ProduksiRopTerbaruItem] = []
 

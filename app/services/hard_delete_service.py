@@ -421,6 +421,21 @@ def hard_delete_document(db: Session, document_type: str, document_id: UUID,
         reason=reason,
     )
 
+    # === Update #085 — capture baris ROP yang menaut PO ini SEBELUM delete
+    # (rincian PO ikut terhapus cascade → cakupan belanja berkurang; status
+    # ROP perlu di-sync setelahnya: SELESAI bisa kembali PROSES). ===
+    rop_item_ids = []
+    if document_type == 'purchase_order':
+        from app.models.detail.purchase_order_detail import PurchaseOrderDetail
+        rop_item_ids = [
+            rid for (rid,) in db.query(PurchaseOrderDetail.rop_item_id)
+            .filter(
+                PurchaseOrderDetail.purchase_order_id == obj.id,
+                PurchaseOrderDetail.rop_item_id.isnot(None),
+            )
+            .all()
+        ]
+
     try:
         _delete_document(db, document_type, obj, journal_id)
         db.add(log)
@@ -428,6 +443,15 @@ def hard_delete_document(db: Session, document_type: str, document_id: UUID,
     except IntegrityError:
         db.rollback()
         raise ValueError('Dokumen direferensikan dokumen lain, tidak dapat dihapus')
+
+    # === Update #085 — sinkron status ROP setelah PO dihapus permanen. ===
+    if rop_item_ids:
+        try:
+            from app.services.produksi_service import sync_rop_status_from_po_changes
+            sync_rop_status_from_po_changes(db, rop_item_ids)
+        except Exception as exc:  # pragma: no cover — penghapusan tetap sukses
+            db.rollback()
+            logger.warning(f"[#085] Gagal sinkron status ROP setelah hapus PO {number}: {exc}")
 
     logger.info(
         f"Hard delete {document_type} {number} ({document_id}) oleh "

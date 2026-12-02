@@ -10,8 +10,12 @@ sub-kolom: ORDER dan STOK — update ASAHI #003).
 Terdapat kolom Note (kiri) dan blok tanda tangan DIBUAT / DIPERIKSA /
 DIKETAHUI / DISETUJUI (input nama) di kanan bawah.
 
-Workflow (update ASAHI #003): form diisi → Simpan (status DRAFT) →
-tombol "Buat ROP" (final — status DIBUAT, tidak bisa diedit lagi).
+Workflow (update ASAHI #003; #085): form diisi → Simpan Draft (DRAFT) /
+Terbitkan (tombol "Buat ROP") → status PROSES (MASIH BISA DIEDIT — tiap
+simpan edit menaikkan kolom `rev`, tampil "... Rev.N") → SELESAI OTOMATIS
+saat semua item sudah dibelanjakan PO aktif (lihat produksi_service.
+sync_rop_status_from_po_changes). DIBUAT = legacy pra-#085 (dianggap
+SELESAI di tampilan/filter — tanpa migrasi data).
 
 Distribusi salinan cetak: PUTIH = PURCHASING, KUNING = PRODUKSI,
 MERAH = ENGINEERING.
@@ -28,10 +32,17 @@ from app.models.base import BaseMixin
 
 class StatusRequestOrderPart(str, enum.Enum):
     """DRAFT = masih disusun (bisa diedit/dihapus);
-    DIBUAT = dokumen final (hasil tombol "Buat ROP" — update ASAHI #003,
-    menggantikan konsep DISETUJUI)."""
+    PROSES = diterbitkan Engineering, menunggu item dibelanjakan PO — masih
+    bisa diedit (rev naik tiap simpan) — update #085 (menggantikan alur lama
+    yang langsung final DIBUAT, update ASAHI #003);
+    SELESAI = otomatis saat SEMUA item sudah dibelanjakan PO aktif atau stok
+    gudang mencukupi — terkunci (read-only);
+    DIBUAT = LEGACY pra-#085 — dokumen final alur lama; TANPA migrasi data,
+    dianggap/ditampilkan sebagai SELESAI."""
 
     DRAFT = "DRAFT"
+    PROSES = "PROSES"
+    SELESAI = "SELESAI"
     DIBUAT = "DIBUAT"
 
 
@@ -39,6 +50,10 @@ class RequestOrderPart(BaseModel, BaseMixin):
     __tablename__ = "request_order_part"
 
     no_rop = Column(String(40), unique=True, nullable=False, index=True)  # "ROP ASI/YYYY/NNN"
+    # === Update #085 — jumlah revisi edit pasca-terbit (status PROSES).
+    # 0 = belum pernah diedit (tampil tanpa suffix); 1 → "ROP ASI/2026/001
+    # Rev.1", 2 → Rev.2, dst. Nomor DASAR tidak pernah berubah. ===
+    rev = Column(Integer, nullable=False, default=0, server_default="0")
     tanggal = Column(DateTime(timezone=True), nullable=False)
 
     # Header form

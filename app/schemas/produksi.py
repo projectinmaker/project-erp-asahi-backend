@@ -129,9 +129,15 @@ class RequestOrderPartUpdate(BaseSchema):
 
 
 class RequestOrderPartListResponse(BaseSchema):
-    """Baris list tanpa items (berat) — hanya agregat jumlah baris."""
+    """Baris list tanpa items (berat) — hanya agregat jumlah baris.
+
+    Update #085: + ``rev`` (revisi edit; 0 = tanpa "Rev.") dan
+    ``item_dibelanjakan`` (x dari kolom "x/y item" Dibelanjakan PO — item
+    dihitung dibelanjakan bila seluruh kekurangannya tertutup PO aktif atau
+    stok gudang mencukupi; tampil untuk SEMUA status)."""
     id: UUID
     no_rop: str
+    rev: int = 0
     tanggal: datetime
     project_name: str
     model: Optional[str] = None
@@ -147,6 +153,7 @@ class RequestOrderPartListResponse(BaseSchema):
     created_at: datetime
     updated_at: datetime
     total_item: int = 0
+    item_dibelanjakan: int = 0
     sales_order: Optional[SalesOrderInfoResponse] = None
     pelanggan: Optional[PelangganSimpleResponse] = None
     creator: Optional[PenggunaSimpleResponse] = None
@@ -155,6 +162,10 @@ class RequestOrderPartListResponse(BaseSchema):
 class RequestOrderPartResponse(RequestOrderPartBase):
     id: UUID
     no_rop: str
+    # === Update #085 — revisi edit pasca-terbit + hitungan item dibelanjakan
+    # PO (dipakai form view/edit menampilkan progres belanja). ===
+    rev: int = 0
+    item_dibelanjakan: int = 0
     pelanggan_id: UUID
     status: str
     created_by: UUID

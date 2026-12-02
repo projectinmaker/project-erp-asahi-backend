@@ -53,7 +53,7 @@ def get_request_order_part_list(
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
     search: Optional[str] = Query(None, description="Cari no ROP, project, model, no SO, nama customer"),
-    status_filter: Optional[str] = Query(None, alias="status", description="Filter status (DRAFT/DIBUAT)"),
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter status (DRAFT/PROSES/SELESAI — SELESAI mengikutkan legacy DIBUAT)"),
     sales_order_id: Optional[UUID] = Query(None, description="Filter per Sales Order"),
     tanggal_from: Optional[datetime] = Query(None, description="Filter tanggal mulai"),
     tanggal_to: Optional[datetime] = Query(None, description="Filter tanggal sampai"),
@@ -195,7 +195,7 @@ def parse_request_order_part_import(
 
 @router.get("/request-order-part/export")
 def export_request_order_part(
-    status_filter: Optional[str] = Query(None, alias="status", description="Filter status (DRAFT/DIBUAT)"),
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter status (DRAFT/PROSES/SELESAI — SELESAI mengikutkan legacy DIBUAT)"),
     sales_order_id: Optional[UUID] = Query(None, description="Filter per Sales Order"),
     db: Session = Depends(get_current_db),
     current_user: Pengguna = Depends(get_current_user),
@@ -207,6 +207,10 @@ def export_request_order_part(
     No SO, Pelanggan, No, ID Part, Description, Material, Qty, QS,
     Keterangan Order, Keterangan Stok, Status, Tanda Tangan (4 kolom),
     Dibuat Oleh (user), Waktu Dibuat.
+
+    Update #085: No ROP menampilkan revisi ("... Rev.N" bila pernah diedit
+    pasca-terbit); nilai status baru PROSES/SELESAI (legacy DIBUAT
+    dinormalisasi SELESAI); filter "SELESAI" mengikutkan DIBUAT.
     """
     from app.services.excel_service import workbook_from_rows, workbook_to_stream
     from fastapi.responses import StreamingResponse
@@ -218,14 +222,24 @@ def export_request_order_part(
         RequestOrderPartItem.request_order_part
     )
     if status_filter:
+        status_u = (status_filter or "").upper()
         try:
-            status_enum = StatusRequestOrderPart(status_filter.upper())
+            # === Update #085 — SELESAI mengikutkan legacy DIBUAT ===
+            if status_u == "SELESAI":
+                q = q.filter(RequestOrderPart.status.in_([
+                    StatusRequestOrderPart.SELESAI,
+                    StatusRequestOrderPart.DIBUAT,
+                ]))
+            else:
+                q = q.filter(RequestOrderPart.status == StatusRequestOrderPart(status_u))
         except ValueError:
             raise HTTPException(status_code=400, detail=f"Status tidak valid: {status_filter}")
-        q = q.filter(RequestOrderPart.status == status_enum)
     if sales_order_id:
         q = q.filter(RequestOrderPart.sales_order_id == sales_order_id)
     items = q.order_by(RequestOrderPartItem.no).all()
+
+    # === Update #085 — helper tampilan nomor + revisi ===
+    from app.services.produksi_service import format_no_rop_display
 
     data_rows = []
     for it in items:
@@ -233,8 +247,9 @@ def export_request_order_part(
         so = rop.sales_order
         pelanggan = rop.pelanggan
         creator = rop.creator
+        _status_raw = getattr(rop.status, "value", rop.status)
         data_rows.append([
-            rop.no_rop,
+            format_no_rop_display(rop),
             rop.tanggal.strftime("%d/%m/%Y") if rop.tanggal else None,
             rop.project_name,
             rop.model,
@@ -248,7 +263,8 @@ def export_request_order_part(
             it.qs,
             it.keterangan_order,
             it.keterangan_stok,
-            getattr(rop.status, "value", rop.status),
+            # === Update #085 — status tampilan: legacy DIBUAT → SELESAI ===
+            "SELESAI" if _status_raw == "DIBUAT" else _status_raw,
             rop.dibuat_oleh,
             rop.diperiksa_oleh,
             rop.diketahui_oleh,
@@ -278,6 +294,30 @@ def export_request_order_part(
     )
 
 
+@router.get("/request-order-part/export-rows")
+def export_request_order_part_rows(
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter status (DRAFT/PROSES/SELESAI — SELESAI mengikutkan legacy DIBUAT)"),
+    sales_order_id: Optional[UUID] = Query(None, description="Filter per Sales Order"),
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """=== Update #085 — baris JSON daftar ROP untuk export PDF. ===
+
+    Mirror pola export-rows Pesanan Pembelian (#080): frontend memanggil
+    endpoint ini (mengikuti filter aktif — sama seperti tombol export
+    Excel), merender tabel ringkas off-screen, lalu generatePDF A4
+    LANDSCAPE (jsPDF). Satu baris = satu ROP: No SO, No ROP (+Rev),
+    Tanggal, Project, Model, Customer, Total Item, Dibelanjakan PO
+    ("x/y"), Status (legacy DIBUAT dinormalisasi SELESAI).
+    """
+    try:
+        return svc.get_request_order_part_export_rows(
+            db, status=status_filter, sales_order_id=sales_order_id,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @router.get("/request-order-part/{rop_id}", response_model=RequestOrderPartResponse)
 def get_request_order_part(
     rop_id: UUID,
@@ -298,7 +338,13 @@ def update_request_order_part(
     db: Session = Depends(get_current_db),
     current_user: Pengguna = Depends(get_current_user),
 ):
-    """Update Request Order Part (hanya status DRAFT)."""
+    """Update Request Order Part — status DRAFT atau PROSES (update #085;
+    SELESAI/legacy DIBUAT terkunci read-only).
+
+    Semua user dengan akses modul Produksi (permission edit) boleh edit.
+    Tiap simpan edit saat PROSES menaikkan revisi dokumen
+    ("ROP ASI/2026/001" → "... Rev.1" → "... Rev.2", nomor dasar tetap).
+    """
     item = svc.get_request_order_part_by_id(db, rop_id)
     if not item:
         raise HTTPException(status_code=404, detail="Request Order Part tidak ditemukan")
@@ -317,10 +363,12 @@ def buat_request_order_part(
     db: Session = Depends(get_current_db),
     current_user: Pengguna = Depends(get_current_user),
 ):
-    """'Buat ROP' (finalisasi): DRAFT → DIBUAT (update ASAHI #003).
+    """"Buat ROP" (terbitkan): DRAFT → PROSES (update #085 — bukan final).
 
-    Workflow baru tanpa persetujuan: form diisi → Simpan (DRAFT) →
-    tombol "Buat ROP". Dokumen final tidak bisa diedit lagi.
+    ROP otomatis menjadi SELESAI saat SEMUA item sudah dibelanjakan PO
+    aktif (status PO != DIBATALKAN — termasuk draft) atau stok gudang
+    mencukupi. Selama PROSES dokumen masih bisa diedit (rev naik tiap
+    simpan). ROP lama berstatus DIBUAT dianggap SELESAI.
     """
     item = svc.get_request_order_part_by_id(db, rop_id)
     if not item:
