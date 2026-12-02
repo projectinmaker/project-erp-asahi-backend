@@ -767,11 +767,52 @@ class PenawaranUpdate(BaseSchema):
     biaya_tambahan: list[TransaksiBiayaCreate] | None = None
 
 
+# ==========================================
+# Update #087 — REVISI PENAWARAN DENGAN PAYLOAD (simpan dulu baru terbit)
+# ==========================================
+class PenawaranRevisiCreate(BaseSchema):
+    """Payload "Simpan Revisi" penawaran — Update #087.
+
+    Alur revisi BARU (#087): tombol Revisi membuka FORM ter-prefill dari
+    dokumen asal (semua field bisa diubah: tanggal, berlaku hingga, termin,
+    alamat, keterangan, item/harga/diskon nominal per baris, biaya tambahan,
+    diskon global, kartu pajak PPN/PPh23 — checkbox aktif & terisi sesuai
+    dokumen asal). Dokumen revisi BARU + penguncian dokumen asal
+    (→ DIREVISI) hanya terjadi saat payload ini dikirim (klik Simpan) —
+    tidak ada dokumen yang lahir sebelum user menyimpan; batal = tidak
+    ada yang berubah.
+
+    - Pelanggan & No Quotation TIDAK termasuk payload (terkunci — bagian
+      dari nomor dokumen, mirror update_penawaran).
+    - Field bernilai None = salin apa adanya dari dokumen asal. POST tanpa
+      body = revisi salin-utuh (backward compatible pemanggilan lama).
+    - Hasil: dokumen baru no_penawaran SAMA, revisi_ke asal+1, status
+      SELESAI (final — #086); totals dihitung ulang via refresh_totals.
+    """
+    tanggal: datetime | None = None
+    berlaku_hingga: date | None = None
+    syarat_bayar_id: UUID | None = None
+    alamat_pengiriman: str | None = None
+    keterangan: str | None = None
+    mata_uang: str | None = None
+    diskon_global: Decimal | None = None
+    # === Update #087 — flag pajak revisi mengikuti form (mirror create). ===
+    ppn: Decimal | None = None
+    ppn_applicable: bool | None = None
+    pph23: Decimal | None = None
+    pph23_applicable: bool | None = None
+    details: list[PenawaranDetailCreate] | None = None
+    biaya_tambahan: list[TransaksiBiayaCreate] | None = None
+
+
 class PenawaranResponse(PenawaranBase):
     id: UUID
     no_penawaran: str
-    # === Update #032 — revisi dokumen (1 = asal; 2 = Rev. 2, dst) + jumlah
-    # pemakaian SO (repeat order; baris ini dihitung dari link SO). ===
+    # === Update #032 — revisi dokumen (1 = asal; 2 = revisi pertama, dst)
+    # + jumlah pemakaian SO (repeat order; baris ini dihitung dari link SO).
+    # === Update #087 — LABEL TAMPILAN "Rev. N" = revisi_ke − 1 (dokumen
+    # revisi PERTAMA tampil "Rev. 1", dokumen asal tanpa label). Nilai
+    # revisi_ke di DB tidak berubah (1 = asal; 2 = Rev. 1; 3 = Rev. 2). ===
     revisi_ke: int = 1
     digunakan_count: int = 0
     # === Update #039 — SISA PENAWARAN (alur DP bertahap: satu penawaran,

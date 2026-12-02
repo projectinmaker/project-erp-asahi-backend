@@ -37,6 +37,8 @@ from app.schemas.penjualan import (
     SalesOrderSisaResponse,
     PengirimanSisaResponse,
     PenawaranCreate, PenawaranUpdate, PenawaranResponse,
+    # === Update #087 — payload form revisi penawaran (simpan dulu baru terbit) ===
+    PenawaranRevisiCreate,
     # === Update #031 — No Quotation + katalog item + termin SO ===
     PenawaranKatalogItemResponse,
     NomorQuotationPreviewResponse,
@@ -1539,24 +1541,52 @@ def cancel_penawaran(
 
 
 # === Update #032 — REVISI PENAWARAN: dokumen baru nomor sama (Rev. N). ===
+# === Update #087 — ALUR BARU "SIMPAN DULU BARU TERBIT": endpoint menerima
+# PAYLOAD FORM REVISI (body optional). Frontend membuka form revisi
+# ter-prefill dari dokumen asal (tanpa memanggil API apa pun) — dokumen
+# revisi + penguncian dokumen asal (DIREVISI) hanya terjadi saat payload
+# dikirim di sini (klik Simpan di form revisi). ===
 @router.post("/penawaran/{penawaran_id}/revisi", response_model=PenawaranResponse, status_code=status.HTTP_201_CREATED)
 def revisi_penawaran(
     penawaran_id: UUID,
+    data_in: PenawaranRevisiCreate | None = Body(None),
     db: Session = Depends(get_current_db),
     current_user: Pengguna = Depends(get_current_user),
 ):
-    """Buat dokumen REVISI penawaran — Update #032 (revisi #086).
+    """Buat dokumen REVISI penawaran — Update #032 (revisi #086/#087).
 
     - Guard: hanya penawaran berstatus SELESAI (final). DRAFT (legacy
       pra-#086) cukup diedit langsung; DIREVISI/DIBATALKAN ditolak.
-    - Dokumen BARU dibuat: No Quotation SAMA + "Rev. N" (revisi_ke+1),
-      status === Update #086 — SELESAI (final, mirror create) ===, isi
-      disalin utuh dari dokumen asal.
+    - BODY OPSIONAL (Update #087):
+      * DENGAN payload → isi revisi dari FORM revisi (tanggal, termin,
+        alamat, keterangan, item & nama item, harga, diskon nominal,
+        biaya tambahan, diskon global, kartu pajak PPN/PPh23 — semua bisa
+        diubah; pelanggan & No Quotation terkunci). Totals dihitung ulang.
+      * TANPA payload (legacy) → revisi salin-utuh dari dokumen asal.
+    - Dokumen BARU dibuat: No Quotation SAMA + penanda revisi
+      (revisi_ke+1; tampil "Rev. N" dengan N = revisi_ke − 1 → revisi
+      PERTAMA tampil "Rev. 1" — Update #087), status === Update #086 —
+      SELESAI (final, mirror create) ===.
     - Dokumen asal berubah jadi DIREVISI (terkunci — tidak bisa dipakai
       buat SO / diedit; jejak harga lama utuh untuk audit).
     """
     try:
-        return penawaran_service.create_revisi(db, penawaran_id, current_user)
+        return penawaran_service.create_revisi(
+            db, penawaran_id, current_user,
+            tanggal=data_in.tanggal if data_in else None,
+            berlaku_hingga=data_in.berlaku_hingga if data_in else None,
+            syarat_bayar_id=data_in.syarat_bayar_id if data_in else None,
+            alamat_pengiriman=data_in.alamat_pengiriman if data_in else None,
+            keterangan=data_in.keterangan if data_in else None,
+            mata_uang=data_in.mata_uang if data_in else None,
+            diskon_global=data_in.diskon_global if data_in else None,
+            ppn=data_in.ppn if data_in else None,
+            ppn_applicable=data_in.ppn_applicable if data_in else None,
+            pph23=data_in.pph23 if data_in else None,
+            pph23_applicable=data_in.pph23_applicable if data_in else None,
+            details_data=[d.model_dump() for d in data_in.details] if (data_in and data_in.details is not None) else None,
+            biaya_data=[b.model_dump() for b in data_in.biaya_tambahan] if (data_in and data_in.biaya_tambahan is not None) else None,
+        )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
 

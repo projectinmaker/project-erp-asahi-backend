@@ -96,8 +96,10 @@ class Penawaran(BaseModel, BaseMixin):
     #     DRAFT hanya dimiliki dokumen lama (pra-#086) — tetap bisa diedit
     #     langsung (kompatibilitas penuh, tanpa migrasi data status). ===
     status = Column(String(20), nullable=False, default="SELESAI")
-    # === Update #032 — penanda revisi dokumen: 1 = dokumen asal; 2 = Rev. 2;
-    # dst. Nomor penawaran TIDAK berubah antar revisi (tampil "Rev. N"). ===
+    # === Update #032 — penanda revisi dokumen: 1 = dokumen asal; 2 = revisi
+    # pertama; dst. Nomor penawaran TIDAK berubah antar revisi.
+    # === Update #087 — LABEL TAMPILAN "Rev. N" = revisi_ke − 1 (revisi
+    # pertama tampil "Rev. 1"; dokumen asal tanpa label). ===
     revisi_ke = Column(Integer, nullable=False, default=1, server_default="1")
     created_by = Column(UUID(as_uuid=True), ForeignKey("pengguna.id"), nullable=True)
 

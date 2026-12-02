@@ -30,10 +30,17 @@ TANPA workflow:
   * Penawaran SELESAI tetap bisa dipakai lagi membuat SO baru (repeat order);
     penawaran tidak "hangus". Counter pemakaian = jumlah SO yang menaut
     penawaran_id (model property digunakan_count).
-  * create_revisi: penawaran SELESAI direvisi → dokumen BARU berstatus DRAFT,
-    no_penawaran SAMA, revisi_ke+1 (tampil "Rev. N"); dokumen asal jadi
-    DIREVISI (terkunci — tidak bisa dipakai/diedit; jejak harga lama utuh).
+  * create_revisi: penawaran SELESAI direvisi → dokumen BARU berstatus
+    SELESAI (final — #086), no_penawaran SAMA, revisi_ke+1 (tampil "Rev. N";
+    label N = revisi_ke − 1 — #087: revisi PERTAMA tampil "Rev. 1");
+    dokumen asal jadi DIREVISI (terkunci — tidak bisa dipakai/diedit;
+    jejak harga lama utuh).
     DRAFT cukup diedit langsung (tanpa dokumen baru — keputusan user #032).
+  * Update #087 — ALUR REVISI "SIMPAN DULU BARU TERBIT": form revisi
+    ter-prefill dari dokumen asal di FRONTEND (semua field bisa diubah,
+    termasuk kartu pajak PPN/PPh23 & nama item); dokumen revisi BARU hanya
+    tercipta saat payload dikirim (klik Simpan) — POST tanpa payload
+    (legacy) tetap didukung = revisi salin-utuh.
 """
 
 from datetime import UTC, date, datetime
@@ -629,8 +636,10 @@ def convert_to_so(db: Session, penawaran_id: UUID, user):
         raise ValueError("Penawaran tidak memiliki baris detail")
 
     keterangan = f"Dari Penawaran {penawaran.no_penawaran}"
+    # === Update #087 — label "Rev. N" = revisi_ke − 1 (revisi pertama tampil
+    # "Rev. 1"); dokumen asal (revisi_ke=1) tanpa label. ===
     if penawaran.revisi_ke and penawaran.revisi_ke > 1:
-        keterangan += f" Rev. {penawaran.revisi_ke}"
+        keterangan += f" Rev. {penawaran.revisi_ke - 1}"
     if penawaran.keterangan:
         keterangan = f"{keterangan} — {penawaran.keterangan}"
 
@@ -691,7 +700,8 @@ def convert_to_so(db: Session, penawaran_id: UUID, user):
     db.refresh(so)
     logger.info(
         f"Penawaran {penawaran.no_penawaran}"
-        + (f" Rev. {penawaran.revisi_ke}" if (penawaran.revisi_ke or 1) > 1 else "")
+        # === Update #087 — label tampilan "Rev. N" = revisi_ke − 1. ===
+        + (f" Rev. {penawaran.revisi_ke - 1}" if (penawaran.revisi_ke or 1) > 1 else "")
         + f" converted to SalesOrder {so.no_pesanan}"
     )
     return so
@@ -703,15 +713,48 @@ def convert_to_so(db: Session, penawaran_id: UUID, user):
 
 
 @atomic_accounting_write
-def create_revisi(db: Session, penawaran_id: UUID, user) -> Penawaran:
-    """Buat dokumen REVISI penawaran — Update #032 (revisi #086).
+def create_revisi(
+    db: Session,
+    penawaran_id: UUID,
+    user,
+    # === Update #087 — PAYLOAD FORM REVISI (alur "simpan dulu baru terbit"):
+    # frontend membuka form revisi ter-prefill dari dokumen asal (TANPA
+    # memanggil API), user mengubah apa saja (tanggal, termin, item & nama
+    # item, harga, diskon nominal, biaya, kartu pajak PPN/PPh23, diskon
+    # global), lalu klik Simpan → payload dikirim ke endpoint ini → dokumen
+    # revisi BARU terbit + dokumen asal terkunci (DIREVISI). Semua param
+    # None = salin utuh dari dokumen asal (backward compatible pemanggilan
+    # lama tanpa body). ===
+    tanggal: datetime | None = None,
+    berlaku_hingga: date | None = None,
+    syarat_bayar_id: UUID | None = None,
+    alamat_pengiriman: str | None = None,
+    keterangan: str | None = None,
+    mata_uang: str | None = None,
+    diskon_global: Decimal | None = None,
+    ppn: Decimal | None = None,
+    ppn_applicable: bool | None = None,
+    pph23: Decimal | None = None,
+    pph23_applicable: bool | None = None,
+    details_data: list | None = None,
+    biaya_data: list | None = None,
+) -> Penawaran:
+    """Buat dokumen REVISI penawaran — Update #032/#086, alur #087.
 
     Penawaran SELESAI (final) direvisi menjadi dokumen BARU:
-    - no_penawaran SAMA (nomor tidak berubah — revisi_ke+1, tampil "Rev. N").
+    - no_penawaran SAMA (nomor tidak berubah — revisi_ke+1; tampil
+      "Rev. N" dengan N = revisi_ke − 1 → revisi PERTAMA tampil
+      "Rev. 1" — Update #087).
     - Semua header + detail (barang master & item bebas) + biaya tambahan
-      disalin utuh; status === Update #086 — SELESAI (final) sama seperti
-      penawaran baru, langsung bisa direvisi lagi / dibuatkan SO ===
-      (pelanggan & No Quotation tetap terkunci — bagian dari nomor).
+      diambil dari PAYLOAD (form revisi #087 — prefill dokumen asal, user
+      bebas mengubah; kartu pajak PPN/PPh23 & diskon nominal ikut payload)
+      atau — bila payload kosong — disalin utuh dari dokumen asal (legacy).
+      Status hasil === Update #086 — SELESAI (final) sama seperti penawaran
+      baru, langsung bisa direvisi lagi / dibuatkan SO === (pelanggan &
+      No Quotation tetap terkunci — bagian dari nomor).
+    - Totals SELALU dihitung ulang via document_totals.refresh_totals
+      (payload bisa mengubah diskon/pajak; jalur salin-utuh menghasilkan
+      nilai yang sama).
     - Dokumen ASAL berubah jadi DIREVISI: terkunci (tidak bisa dipakai buat
       SO / diedit / direvisi lagi) — jejak harga lama tetap utuh untuk audit.
     - SO-SO yang sudah dibuat dari dokumen asal TIDAK berubah (mereka memakai
@@ -734,24 +777,32 @@ def create_revisi(db: Session, penawaran_id: UUID, user) -> Penawaran:
         )
 
     revisi_ke = (penawaran.revisi_ke or 1) + 1
+    # Update #087 — payload detail terisi → gunakan; kosong → salin-utuh asal.
+    use_payload = details_data is not None or biaya_data is not None
 
     baru = Penawaran(
         no_penawaran=penawaran.no_penawaran,
         revisi_ke=revisi_ke,
-        tanggal=datetime.now(UTC),
-        berlaku_hingga=penawaran.berlaku_hingga,
+        # === Update #087 — tanggal revisi: dari payload form; tanpa payload
+        # dokumen revisi terbit HARI INI (bukan tanggal asal — revisi adalah
+        # penerbitan ulang penawaran). ===
+        tanggal=tanggal if tanggal is not None else datetime.now(UTC),
+        berlaku_hingga=berlaku_hingga if berlaku_hingga is not None else penawaran.berlaku_hingga,
         pelanggan_id=penawaran.pelanggan_id,
-        syarat_bayar_id=penawaran.syarat_bayar_id,
-        alamat_pengiriman=penawaran.alamat_pengiriman,
-        keterangan=penawaran.keterangan,
+        syarat_bayar_id=syarat_bayar_id if syarat_bayar_id is not None else penawaran.syarat_bayar_id,
+        alamat_pengiriman=alamat_pengiriman if alamat_pengiriman is not None else penawaran.alamat_pengiriman,
+        keterangan=keterangan if keterangan is not None else penawaran.keterangan,
         customer_po_number=penawaran.customer_po_number,
         customer_code=penawaran.customer_code,
-        mata_uang=penawaran.mata_uang,
-        diskon_global=penawaran.diskon_global,
-        sub_total=penawaran.sub_total,
-        total_diskon=penawaran.total_diskon,
-        total_biaya_tambahan=penawaran.total_biaya_tambahan,
-        grand_total=penawaran.grand_total,
+        mata_uang=(mata_uang or penawaran.mata_uang or "IDR"),
+        # === Update #087 — payload form revisi: None = salin nilai asal
+        # (kartu pajak PPN/PPh23 prefill sesuai dokumen asal — checkbox di
+        # form revisi aktif, bisa diubah bebas sebelum Simpan). ===
+        diskon_global=diskon_global if diskon_global is not None else penawaran.diskon_global,
+        ppn=ppn if ppn is not None else penawaran.ppn,
+        ppn_applicable=ppn_applicable if ppn_applicable is not None else penawaran.ppn_applicable,
+        pph23=pph23 if pph23 is not None else penawaran.pph23,
+        pph23_applicable=pph23_applicable if pph23_applicable is not None else penawaran.pph23_applicable,
         # === Update #086 — hasil revisi juga langsung FINAL (mirror create). ===
         status="SELESAI",
         created_by=getattr(user, "id", None) or penawaran.created_by,
@@ -759,39 +810,80 @@ def create_revisi(db: Session, penawaran_id: UUID, user) -> Penawaran:
     db.add(baru)
     db.flush()
 
-    # Salin baris detail (barang master & item bebas apa adanya — link
-    # katalog tetap dibawa supaya saran katalog tetap relevan).
-    for d in penawaran.details:
-        db.add(PenawaranDetail(
-            penawaran_id=baru.id,
-            barang_id=d.barang_id,
-            katalog_id=d.katalog_id,
-            item_nama=d.item_nama,
-            item_satuan=d.item_satuan,
-            satuan_id=d.satuan_id,
-            qty=d.qty,
-            harga=d.harga,
-            diskon=d.diskon,
-            sub_total=d.sub_total,
-            keterangan=d.keterangan,
-        ))
+    if use_payload:
+        # === Update #087 — baris dari FORM revisi (normalisasi + upsert
+        # katalog utk item bebas — mirror create_penawaran). ===
+        details_data = details_data or []
+        biaya_data = biaya_data or []
+        _normalize_details(details_data)
+        for d in details_data:
+            if not d.get("barang_id"):
+                _normalize_free_item(d)
+        for d in details_data:
+            katalog_id = None
+            if not d.get("barang_id"):
+                katalog = _upsert_katalog(db, d["item_nama"], d.get("item_satuan"), safe_decimal(d.get("harga")))
+                katalog_id = katalog.id
+            db.add(PenawaranDetail(
+                penawaran_id=baru.id,
+                barang_id=d.get("barang_id") or None,
+                katalog_id=katalog_id,
+                item_nama=d.get("item_nama"),
+                item_satuan=d.get("item_satuan"),
+                satuan_id=d.get("satuan_id"),
+                qty=safe_int(d.get("qty")),
+                harga=safe_decimal(d.get("harga")),
+                diskon=safe_decimal(d.get("diskon")),
+                sub_total=safe_decimal(d.get("sub_total")),
+                keterangan=d.get("keterangan"),
+            ))
+        for b in biaya_data:
+            db.add(TransaksiBiaya(
+                nama=b["nama"],
+                jumlah=safe_decimal(b.get("jumlah")),
+                penawaran_id=baru.id,
+            ))
+    else:
+        # Salin baris detail (barang master & item bebas apa adanya — link
+        # katalog tetap dibawa supaya saran katalog tetap relevan).
+        for d in penawaran.details:
+            db.add(PenawaranDetail(
+                penawaran_id=baru.id,
+                barang_id=d.barang_id,
+                katalog_id=d.katalog_id,
+                item_nama=d.item_nama,
+                item_satuan=d.item_satuan,
+                satuan_id=d.satuan_id,
+                qty=d.qty,
+                harga=d.harga,
+                diskon=d.diskon,
+                sub_total=d.sub_total,
+                keterangan=d.keterangan,
+            ))
 
-    # Salin biaya tambahan
-    for b in penawaran.biaya_tambahan:
-        db.add(TransaksiBiaya(
-            penawaran_id=baru.id,
-            nama=b.nama,
-            jumlah=b.jumlah,
-        ))
+        # Salin biaya tambahan
+        for b in penawaran.biaya_tambahan:
+            db.add(TransaksiBiaya(
+                penawaran_id=baru.id,
+                nama=b.nama,
+                jumlah=b.jumlah,
+            ))
 
     # Dokumen asal terkunci sebagai DIREVISI
     penawaran.status = "DIREVISI"
     db.add(penawaran)
 
+    # === Update #087 — totals SELALU dihitung ulang (payload revisi bisa
+    # mengubah diskon/pajak/item; jalur salin-utuh menghasilkan nilai sama). ===
+    from app.services.document_totals import refresh_totals
+    db.flush()
+    refresh_totals(baru)
+
     db.commit()
     db.refresh(baru)
     logger.info(
-        f"Penawaran {penawaran.no_penawaran} direvisi → Rev. {revisi_ke} "
+        # === Update #087 — label tampilan "Rev. N" = revisi_ke − 1. ===
+        f"Penawaran {penawaran.no_penawaran} direvisi → Rev. {revisi_ke - 1} "
         f"(dokumen lama {penawaran.id} → DIREVISI)"
     )
     return baru
