@@ -14,5 +14,6 @@ class StockBalance(BaseModel, BaseMixin):
     barang_id = Column(UUID(as_uuid=True), ForeignKey('barang.id'), nullable=False, index=True)
     gudang_id = Column(UUID(as_uuid=True), ForeignKey('gudang.id'), nullable=True)
     location_key = Column(String(36), nullable=False)
-    qty = Column(Integer, nullable=False, default=0)
+    # === Update #093 — qty DESIMAL (Numeric(18,3); semula Integer). ===
+    qty = Column(Numeric(18, 3), nullable=False, default=0)
     nilai = Column(Numeric(18, 2), nullable=False, default=0)

@@ -19,17 +19,18 @@ class TipeMutasiStok(str, enum.Enum):
 class StokMutasi(BaseModel, BaseMixin):
     __tablename__ = "stok_mutasi"
 
-    warehouse_qty_before = Column(Integer, nullable=True)
-    warehouse_qty_after = Column(Integer, nullable=True)
+    # === Update #093 — qty DESIMAL (Numeric(18,3); semula Integer). ===
+    warehouse_qty_before = Column(Numeric(18, 3), nullable=True)
+    warehouse_qty_after = Column(Numeric(18, 3), nullable=True)
     global_value_after = Column(Numeric(18, 2), nullable=True)
     cost_parts = Column(JSON, nullable=True)
     inventory_account_id = Column(UUID(as_uuid=True), ForeignKey('akun_perkiraan.id'), nullable=True)
     expense_account_id = Column(UUID(as_uuid=True), ForeignKey('akun_perkiraan.id'), nullable=True)
     barang_id = Column(UUID(as_uuid=True), ForeignKey("barang.id"), nullable=False)
     tipe = Column(SQLEnum(TipeMutasiStok), nullable=False)
-    qty = Column(Integer, default=0, nullable=False)
-    saldo_sebelum = Column(Integer, default=0, nullable=False)
-    saldo_sesudah = Column(Integer, default=0, nullable=False)
+    qty = Column(Numeric(18, 3), default=0, nullable=False)
+    saldo_sebelum = Column(Numeric(18, 3), default=0, nullable=False)
+    saldo_sesudah = Column(Numeric(18, 3), default=0, nullable=False)
     ref_module = Column(SQLEnum(RefModule), nullable=True)
     ref_no = Column(String(30), nullable=True, index=True)
     ref_id = Column(UUID(as_uuid=True), nullable=True)

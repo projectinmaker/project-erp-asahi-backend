@@ -85,7 +85,8 @@ class AktivitasTerbaruWidget(BaseSchema):
 class InventoryValueWidget(BaseSchema):
     """Widget Inventory Value (Roadmap §27: "Inventory Value dari backend SUM StockBalance.nilai")."""
     total_nilai: Decimal = Decimal("0")
-    total_qty: int = 0
+    # === Update #093 — qty DESIMAL (mirror kolom stok Numeric(18,3)). ===
+    total_qty: Decimal = Decimal("0")
     barang_count: int = 0
     as_of: Optional[str] = None
 

@@ -17,7 +17,8 @@ class PengirimanBarangDetail(BaseModel, BaseMixin):
     barang_id = Column(UUID(as_uuid=True), ForeignKey("barang.id"), nullable=True)
     item_nama = Column(String(200), nullable=True)
     item_satuan = Column(String(50), nullable=True)
-    qty = Column(Integer, default=0, nullable=False)
+    # === Update #093 — qty DESIMAL (Numeric(18,3); semula Integer). ===
+    qty = Column(Numeric(18, 3), default=0, nullable=False)
     satuan_id = Column(UUID(as_uuid=True), ForeignKey("satuan.id"), nullable=True)
     # === Update #066 — snapshot harga jual & diskon dari LINE SO saat
     #     tarik data (kolom nominal di form/daftar/detail DO). MURNI

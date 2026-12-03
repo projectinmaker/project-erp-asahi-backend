@@ -20,7 +20,8 @@ class PenawaranDetail(BaseModel, BaseMixin):
     item_nama = Column(String(200), nullable=True)
     item_satuan = Column(String(50), nullable=True)
     satuan_id = Column(UUID(as_uuid=True), ForeignKey("satuan.id"), nullable=True)
-    qty = Column(Integer, default=0, nullable=False)
+    # === Update #093 — qty DESIMAL (Numeric(18,3); semula Integer). ===
+    qty = Column(Numeric(18, 3), default=0, nullable=False)
     harga = Column(Numeric(18, 2), default=0, nullable=False)
     # === Update #086 — diskon baris NOMINAL Rp (semula persen; dilebarkan
     #     5,2 → 18,2 + backfill oleh migrasi cp0000000044). Subtotal baris

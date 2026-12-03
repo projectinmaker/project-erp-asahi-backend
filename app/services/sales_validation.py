@@ -1,6 +1,8 @@
 """sales_validation.py
 
-Helper untuk enforce Master Roadmap §11-§16 (Sales Chain):
+Helper untuk enforce Master Roadmap §11-§16 (Sales Chain).
+=== Update #093 — seluruh qty mendukung DESIMAL (mirror kolom Numeric(18,3));
+    hasil SUM/efektif TIDAK lagi dibulatkan ke int. ===
 - validate_active_customer: cek Pelanggan AKTIF
 - validate_over_delivery: cek qty delivered <= qty ordered per SO detail
 - validate_over_invoice: cek qty invoiced <= qty delivered per delivery detail
@@ -12,6 +14,7 @@ Helper untuk enforce Master Roadmap §11-§16 (Sales Chain):
 Dipakai oleh:
 - app/services/penjualan_service.py (create/update pengiriman, invoice, retur)
 """
+from decimal import Decimal
 from uuid import UUID
 from typing import Optional
 from fastapi import HTTPException
@@ -70,7 +73,7 @@ def get_qty_delivered_so_far(
     db: Session,
     sales_order_detail_id: UUID,
     exclude_pengiriman_detail_id: Optional[UUID] = None,
-) -> int:
+) -> Decimal:
     """Hitung total qty yang sudah dideliver untuk SalesOrderDetail tertentu.
 
     Filter: hanya hitung PengirimanBarangDetail yang status pengirimannya
@@ -83,7 +86,7 @@ def get_qty_delivered_so_far(
             (mis. kalau sedang update, exclude dirinya sendiri)
 
     Return:
-        int total qty already delivered
+        Decimal total qty already delivered
     """
     query = (
         db.query(func.coalesce(func.sum(PengirimanBarangDetail.qty), 0))
@@ -95,14 +98,15 @@ def get_qty_delivered_so_far(
     )
     if exclude_pengiriman_detail_id is not None:
         query = query.filter(PengirimanBarangDetail.id != exclude_pengiriman_detail_id)
-    return int(query.scalar() or 0)
+    # === Update #093 — qty DESIMAL: tanpa cast int (SUM Numeric). ===
+    return query.scalar() or 0
 
 
 def get_qty_invoiced_so_far(
     db: Session,
     delivery_detail_id: UUID,
     exclude_invoice_detail_id: Optional[UUID] = None,
-) -> int:
+) -> Decimal:
     """Hitung total qty yang sudah di-invoice untuk PengirimanBarangDetail tertentu.
 
     Filter: hanya hitung SalesInvoiceDetail yang status invoicenya
@@ -115,7 +119,7 @@ def get_qty_invoiced_so_far(
             (mis. kalau sedang update, exclude dirinya sendiri)
 
     Return:
-        int total qty already invoiced
+        Decimal total qty already invoiced
     """
     query = (
         db.query(func.coalesce(func.sum(SalesInvoiceDetail.qty), 0))
@@ -127,14 +131,15 @@ def get_qty_invoiced_so_far(
     )
     if exclude_invoice_detail_id is not None:
         query = query.filter(SalesInvoiceDetail.id != exclude_invoice_detail_id)
-    return int(query.scalar() or 0)
+    # === Update #093 — qty DESIMAL: tanpa cast int (SUM Numeric). ===
+    return query.scalar() or 0
 
 
 def get_qty_invoiced_effective_for_do_detail(
     db: Session,
     delivery_detail_id: UUID,
     exclude_invoice_detail_id: UUID | None = None,
-) -> int:
+) -> Decimal:
     """Hitung total QTY EFEKTIF yang sudah di-invoice untuk baris DO tertentu.
 
     === Update #046 — paritas perilaku dengan sisi SO (get_qty_invoiced_
@@ -151,8 +156,8 @@ def get_qty_invoiced_effective_for_do_detail(
                                 qty                (fallback harga = 0)
 
     Hanya menghitung invoice ter-link via delivery_detail_id (jalur link
-    langsung baris DO) berstatus DIPROSES / SELESAI. Hasil dibulatkan ke
-    bawah supaya sisa tetap konservatif (tidak over-invoice).
+    langsung baris DO) berstatus DIPROSES / SELESAI. === Update #093: hasil
+    DESIMAL apa adanya (tanpa pembulatan) supaya sisa presisi. ===
 
     Dipakai endpoint /pengiriman/{id}/sisa (tarik No DO di form Invoice).
     """
@@ -175,14 +180,17 @@ def get_qty_invoiced_effective_for_do_detail(
             total += Decimal(sub_total or 0) / harga_dec
         else:
             total += Decimal(qty or 0)
-    return int(total)
+    # === Update #093 — qty DESIMAL: tanpa pembulatan ke bawah — nilai
+    # efektif pecahan (mis. DP setengah dari 0.1) tetap terhitung supaya
+    # sisa faktur presisi dan tidak over-invoice. ===
+    return total
 
 
 def get_qty_invoiced_for_so_detail(
     db: Session,
     sales_order_detail_id: UUID,
     exclude_invoice_detail_id: UUID | None = None,
-) -> int:
+) -> Decimal:
     """Hitung total QTY EFEKTIF yang sudah di-invoice untuk SalesOrderDetail.
 
     Dipakai endpoint sisa SO (tarik data). Menggabungkan DUA jalur link
@@ -199,8 +207,8 @@ def get_qty_invoiced_for_so_detail(
     menghabiskan sisa qty baris. Nilai yang terfaktur dikonversi kembali
     menjadi qty: tiap baris dihitung sebagai (sub_total / harga) bila
     harga > 0 (distribusi DP membuat sub_total = porsi nilai, bukan gross);
-    fallback qty apa adanya bila harga = 0. Hasil dibulatkan ke bawah (int)
-    supaya sisa faktur tetap konservatif (tidak over-invoice). ===
+    fallback qty apa adanya bila harga = 0. === Update #093: hasil DESIMAL
+    apa adanya (tanpa pembulatan) supaya sisa faktur presisi. ===
     """
     from decimal import Decimal
 
@@ -230,14 +238,17 @@ def get_qty_invoiced_for_so_detail(
             total += Decimal(sub_total or 0) / harga_dec
         else:
             total += Decimal(qty or 0)
-    return int(total)
+    # === Update #093 — qty DESIMAL: tanpa pembulatan ke bawah — nilai
+    # efektif pecahan (mis. DP setengah dari 0.1) tetap terhitung supaya
+    # sisa faktur presisi dan tidak over-invoice. ===
+    return total
 
 
 def get_qty_returned_so_far(
     db: Session,
     invoice_detail_id: UUID,
     exclude_retur_detail_id: Optional[UUID] = None,
-) -> int:
+) -> Decimal:
     """Hitung total qty yang sudah di-retur untuk SalesInvoiceDetail tertentu.
 
     Filter: hanya hitung SalesReturDetail yang status returnya
@@ -253,7 +264,8 @@ def get_qty_returned_so_far(
     )
     if exclude_retur_detail_id is not None:
         query = query.filter(SalesReturDetail.id != exclude_retur_detail_id)
-    return int(query.scalar() or 0)
+    # === Update #093 — qty DESIMAL: tanpa cast int (SUM Numeric). ===
+    return query.scalar() or 0
 
 
 # ==========================================
@@ -262,7 +274,7 @@ def get_qty_returned_so_far(
 def validate_over_delivery(
     db: Session,
     sales_order_detail_id: UUID,
-    new_qty: int,
+    new_qty: Decimal,
     exclude_pengiriman_detail_id: Optional[UUID] = None,
     context: str = "Delivery",
 ) -> None:
@@ -307,7 +319,7 @@ def validate_over_delivery(
 def validate_over_invoice(
     db: Session,
     delivery_detail_id: UUID,
-    new_qty: int,
+    new_qty: Decimal,
     exclude_invoice_detail_id: Optional[UUID] = None,
     context: str = "Invoice",
 ) -> None:
@@ -352,7 +364,7 @@ def validate_over_invoice(
 def validate_returnable_qty(
     db: Session,
     invoice_detail_id: UUID,
-    new_qty: int,
+    new_qty: Decimal,
     exclude_retur_detail_id: Optional[UUID] = None,
     context: str = "Sales Return",
 ) -> None:

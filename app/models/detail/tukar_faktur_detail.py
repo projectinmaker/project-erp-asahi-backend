@@ -1,4 +1,4 @@
-from sqlalchemy import Column, ForeignKey, Integer, String
+from sqlalchemy import Column, ForeignKey, Integer, Numeric, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 
@@ -23,7 +23,8 @@ class TukarFakturDetail(BaseModel, BaseMixin):
     item_nama = Column(String(200), nullable=True)
     item_satuan = Column(String(50), nullable=True)
     satuan_id = Column(UUID(as_uuid=True), ForeignKey("satuan.id"), nullable=True)
-    qty = Column(Integer, default=0, nullable=False)
+    # === Update #093 — qty DESIMAL (Numeric(18,3); semula Integer). ===
+    qty = Column(Numeric(18, 3), default=0, nullable=False)
 
     # Relationships
     tukar_faktur = relationship("TukarFaktur", back_populates="details")

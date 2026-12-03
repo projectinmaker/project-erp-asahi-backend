@@ -216,7 +216,10 @@ def reverse_stock_movement(
             # Re-create layer dengan cost_parts asli (preserve harga & tanggal)
             for part in cost_parts:
                 # cost_parts adalah list of dict: {qty, harga, expiry, tanggal}
-                part_qty = int(part.get('qty', 0))
+                # === Update #093 — qty part bisa DESIMAL (str di JSON;
+                #     baris lama int) — konversi ke Decimal tanpa
+                #     pemotongan (semula int() memotong pecahan). ===
+                part_qty = Decimal(str(part.get('qty', 0)))
                 part_harga = Decimal(str(part.get('harga', 0)))
                 part_expiry = part.get('expiry')
                 part_tanggal_str = part.get('tanggal')

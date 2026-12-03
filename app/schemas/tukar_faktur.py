@@ -54,7 +54,8 @@ class TukarFakturDetailCreate(BaseSchema):
     item_nama: str | None = None
     item_satuan: str | None = None
     satuan_id: UUID | None = None
-    qty: int = 0
+    # === Update #093 — qty DESIMAL (mirror invoice; semula int). ===
+    qty: Decimal = Decimal("0")
 
 
 class TukarFakturDetailResponse(TukarFakturDetailCreate):

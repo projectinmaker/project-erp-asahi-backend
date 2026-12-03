@@ -354,7 +354,8 @@ class RekonsiliasiPersediaanBarangItem(BaseSchema):
     id: str
     kode: str
     nama: str
-    qty: int = 0
+    # === Update #093 — qty DESIMAL (mirror kolom stok Numeric(18,3)). ===
+    qty: Decimal = Decimal("0")
     nilai_stok: Decimal = Decimal("0")
     akun_persediaan_id: Optional[str] = None
     status_mapping: str = "MAPPED"  # MAPPED | FALLBACK
@@ -373,7 +374,8 @@ class RekonsiliasiPersediaanBarangBelumDipetakan(BaseSchema):
     id: str
     kode: str
     nama: str
-    qty: int = 0
+    # === Update #093 — qty DESIMAL (mirror kolom stok Numeric(18,3)). ===
+    qty: Decimal = Decimal("0")
     nilai_stok: Decimal = Decimal("0")
     kategori: Optional[str] = None
 

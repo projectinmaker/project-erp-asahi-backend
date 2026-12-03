@@ -15,6 +15,23 @@ from app.services.accounting_control import atomic_accounting_write
 
 
 @atomic_accounting_write
+def _coerce_stok_qty(value):
+    """=== Update #093 — normalisasi qty stok ke Decimal (pecahan ≤ 3 desimal). ===
+
+    Menerima int/Decimal/str. Menolak nilai <= 0 atau > 3 desimal supaya
+    konsisten dengan kolom Numeric(18,3) — penolakan eksplisit lebih baik
+    daripada pembulatan diam-diam oleh database.
+    """
+    try:
+        q = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (ArithmeticError, ValueError, TypeError):
+        raise ValueError('Mode/kuantitas stok tidak valid')
+    if q <= 0 or q != q.quantize(Decimal('0.001')):
+        raise ValueError('Mode/kuantitas stok tidak valid')
+    return q
+
+
+@atomic_accounting_write
 def update_stok_barang(db, barang_id, qty_change, mode="KURANGI", deskripsi="", ref_module=None,
                        ref_no=None, ref_id=None, gudang_id=None, harga_satuan=None, tanggal=None,
                        tanggal_kedaluwarsa=None, incoming_parts=None, exact_total=None):
@@ -24,7 +41,11 @@ def update_stok_barang(db, barang_id, qty_change, mode="KURANGI", deskripsi="", 
     barang = db.get(Barang, barang_id)
     if not barang:
         raise ValueError('Barang tidak ditemukan')
-    if mode not in ('TAMBAH', 'KURANGI') or qty_change <= 0 or int(qty_change) != qty_change:
+    # === Update #093 — qty DESIMAL: kuantitas stok boleh pecahan (mis.
+    #     0.1) maks. 3 angka di belakang koma — mirror kolom Numeric(18,3).
+    #     Semula guard `int(qty_change) != qty_change` menolak pecahan. ===
+    qty_change = _coerce_stok_qty(qty_change)
+    if mode not in ('TAMBAH', 'KURANGI'):
         raise ValueError('Mode/kuantitas stok tidak valid')
     incoming = mode == 'TAMBAH'
     old = barang.stok
@@ -48,7 +69,22 @@ def update_stok_barang(db, barang_id, qty_change, mode="KURANGI", deskripsi="", 
         gudang_id=gudang_id, keterangan=deskripsi, harga_satuan=val['harga_satuan'], total_nilai=val['total_nilai'],
         saldo_nilai_sebelum=val['saldo_nilai_sebelum'], saldo_nilai_sesudah=val['saldo_nilai_sesudah'],
         warehouse_qty_before=val['warehouse_qty_before'], warehouse_qty_after=val['warehouse_qty_after'], global_value_after=total)
-    mutasi.cost_parts = [{key: value.isoformat() if hasattr(value, 'isoformat') else value for key, value in part.items()} for part in val['parts']]
+    # === Update #093 — qty part bisa DESIMAL: Decimal TIDAK bisa
+    #     diserialisasi ke kolom JSON — simpan sebagai STRING; pembaca
+    #     (reversal stok / retur stok) mengonversi balik via
+    #     Decimal(str(...)) dan tetap kompatibel dengan baris lama
+    #     yang menyimpan int. ===
+    mutasi.cost_parts = [
+        {
+            key: (
+                value.isoformat() if hasattr(value, 'isoformat')
+                else str(value) if isinstance(value, Decimal)
+                else value
+            )
+            for key, value in part.items()
+        }
+        for part in val['parts']
+    ]
     db.add(mutasi)
     db.flush()
     return dict(val, barang=barang, mutasi=mutasi, saldo_nilai=val['saldo_nilai_sesudah'])
@@ -57,7 +93,7 @@ def update_stok_barang(db, barang_id, qty_change, mode="KURANGI", deskripsi="", 
 def update_stok_barang_legacy(
     db: Session,
     barang_id: UUID,
-    qty_change: int,
+    qty_change: Decimal | int,  # Update #093 — desimal didukung
     mode: str = "KURANGI",
     deskripsi: str = "",
     ref_module: Optional[RefModule] = None,

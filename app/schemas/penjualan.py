@@ -107,7 +107,10 @@ class SalesOrderDetailBase(BaseSchema):
     item_nama: str | None = None
     item_satuan: str | None = None
     harga: Decimal = Decimal("0")
-    qty: int = 0
+    # === Update #093 — qty DESIMAL (mis. 0.1) kini didukung di seluruh
+    #     modul Penjualan (semula int). Maks. 3 angka di belakang koma
+    #     (kolom DB Numeric(18,3)); nilai > 0 divalidasi service/validator. ===
+    qty: Decimal = Decimal("0")
     # === Update #086 — diskon baris NOMINAL Rp (semula persen):
     # sub_total per baris = harga × qty − diskon. ===
     diskon: Optional[Decimal] = Decimal("0")
@@ -256,7 +259,8 @@ class SalesInvoiceDetailBase(BaseSchema):
     item_nama: str | None = None
     item_satuan: str | None = None
     harga: Decimal = Decimal("0")
-    qty: int = 0
+    # === Update #093 — qty DESIMAL didukung (semula int; maks 3 desimal). ===
+    qty: Decimal = Decimal("0")
     diskon: Optional[Decimal] = Decimal("0")
     sub_total: Decimal = Decimal("0")
     # === Update #042 — field `dp` per-baris invoice DIHAPUS: nilai yang
@@ -390,7 +394,8 @@ class SalesInvoiceResponse(SalesInvoiceBase):
 class SalesReturDetailBase(BaseSchema):
     barang_id: UUID
     harga: Decimal = Decimal("0")
-    qty: int = 0
+    # === Update #093 — qty DESIMAL didukung (semula int; maks 3 desimal). ===
+    qty: Decimal = Decimal("0")
     sub_total: Decimal = Decimal("0")
     # === Phase 4 — Source-line trace (Roadmap §16): link ke detail invoice sumber ===
     sales_invoice_detail_id: Optional[UUID] = None
@@ -484,7 +489,8 @@ class PengirimanBarangDetailBase(BaseSchema):
     barang_id: UUID | None = None
     item_nama: str | None = None
     item_satuan: str | None = None
-    qty: int = Field(gt=0, description="Qty pengiriman harus bilangan bulat positif (> 0)")
+    # === Update #093 — qty DESIMAL didukung (semula "bilangan bulat positif"). ===
+    qty: Decimal = Field(gt=0, description="Qty pengiriman harus lebih dari 0 — desimal boleh (maks. 3 angka di belakang koma)")
     satuan_id: Optional[UUID] = None
     # Phase C fix (Catatan Audit Delivery §7): link ke SO detail untuk over-delivery check
     sales_order_detail_id: Optional[UUID] = None
@@ -580,11 +586,13 @@ class SalesOrderSisaDetailResponse(BaseSchema):
     nama_barang: str | None = None
     satuan_id: UUID | None = None
     satuan_nama: str | None = None
-    qty_pesanan: int
-    qty_terkirim: int
-    qty_terfaktur: int
-    sisa_kirim: int
-    sisa_faktur: int
+    # === Update #093 — qty & sisa DESIMAL (DO/SO bisa 0.1 dst; mirror kolom
+    # Numeric(18,3)). harga/diskon tetap float (perilaku lama). ===
+    qty_pesanan: float
+    qty_terkirim: float
+    qty_terfaktur: float
+    sisa_kirim: float
+    sisa_faktur: float
     harga: float
     diskon: float
     # === Update #042 — field `dp` per-baris DIHAPUS (DP/Pelunasan kini
@@ -644,9 +652,11 @@ class PengirimanSisaDetailResponse(BaseSchema):
     nama_barang: str | None = None
     satuan_id: UUID | None = None
     satuan_nama: str | None = None
-    qty_kirim: int
-    qty_terfaktur: int
-    sisa_faktur: int
+    # === Update #093 — qty & sisa DESIMAL (DO bisa 0.1 dst; mirror kolom
+    # Numeric(18,3)). harga/diskon tetap float (perilaku lama). ===
+    qty_kirim: float
+    qty_terfaktur: float
+    sisa_faktur: float
     harga: float = 0
     diskon: float = 0
     # === Update #042 — field `dp` DIHAPUS (baris SO tidak lagi ber-DP;
@@ -679,7 +689,8 @@ class PenawaranDetailBase(BaseSchema):
     item_nama: str | None = None
     item_satuan: str | None = None
     harga: Decimal = Decimal("0")
-    qty: int = 0
+    # === Update #093 — qty DESIMAL didukung (semula int; maks 3 desimal). ===
+    qty: Decimal = Decimal("0")
     # === Update #086 — diskon baris NOMINAL Rp (semula persen):
     # sub_total per baris = harga × qty − diskon. ===
     diskon: Decimal | None = Decimal("0")

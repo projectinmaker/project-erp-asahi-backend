@@ -26,10 +26,11 @@ class StokKartuLayer(BaseModel, BaseMixin):
     harga_satuan = Column(Numeric(18, 2), nullable=False)
 
     # Qty yang MASUK dalam layer ini
-    qty_masuk = Column(Integer, nullable=False)
+    # === Update #093 — qty DESIMAL (Numeric(18,3); semula Integer). ===
+    qty_masuk = Column(Numeric(18, 3), nullable=False)
 
     # Qty yang SISA (belum terkonsumsi oleh transaksi keluar)
-    qty_sisa = Column(Integer, nullable=False)
+    qty_sisa = Column(Numeric(18, 3), nullable=False)
 
     # Tanggal masuk (digunakan FEFO — semakin dekat expiry, semakin diprioritaskan)
     tanggal_kedaluwarsa = Column(Date, nullable=True)

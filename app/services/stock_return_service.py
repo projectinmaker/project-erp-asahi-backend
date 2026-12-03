@@ -48,10 +48,13 @@ def execute_sales_return(db, obj):
         parts, skip, remaining = [], previous, qty
         for movement in moves:
             for part in movement.cost_parts or []:
-                if skip >= part['qty']:
-                    skip -= part['qty']
+                # === Update #093 — qty part bisa DESIMAL (disimpan str
+                #     di JSON; baris lama int) — konversi ke Decimal. ===
+                part_qty = Decimal(str(part['qty']))
+                if skip >= part_qty:
+                    skip -= part_qty
                     continue
-                take = min(part['qty']-skip, remaining)
+                take = min(part_qty - skip, remaining)
                 skip = 0
                 if take:
                     parts.append({'qty': take, 'harga': part['harga'],

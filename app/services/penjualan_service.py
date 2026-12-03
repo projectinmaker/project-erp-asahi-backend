@@ -324,7 +324,8 @@ def create_sales_order(
         total_diskon = Decimal("0")
         for d in details_data:
             harga = safe_decimal(d.get("harga"))
-            qty = safe_int(d.get("qty"))
+            # === Update #093 — qty DESIMAL: safe_int → safe_decimal. ===
+            qty = safe_decimal(d.get("qty"))
             diskon = safe_decimal(d.get("diskon"))
             line_total = harga * qty
             diskon_nilai = diskon
@@ -391,7 +392,8 @@ def create_sales_order(
                 item_nama=d.get("item_nama"),
                 item_satuan=d.get("item_satuan"),
                 harga=Decimal(str(d["harga"])),
-                qty=int(d["qty"]),
+                # === Update #093 — qty DESIMAL: int → safe_decimal. ===
+                qty=safe_decimal(d["qty"]),
                 diskon=safe_decimal(d.get("diskon")),
                 sub_total=Decimal(str(d["sub_total"])),
                 # Update #7 (B-05): persist satuan per baris (schema Phase B sudah
@@ -980,7 +982,8 @@ def update_sales_order(
                 d["item_nama"] = item_nama
                 d["item_satuan"] = (d.get("item_satuan") or "").strip() or None
             harga = safe_decimal(d.get("harga"))
-            qty = safe_int(d.get("qty"))
+            # === Update #093 — qty DESIMAL: safe_int → safe_decimal. ===
+            qty = safe_decimal(d.get("qty"))
             diskon = safe_decimal(d.get("diskon"))
             # === Update #086 — diskon baris NOMINAL Rp (semula persen). ===
             d["sub_total"] = harga * qty - diskon
@@ -993,7 +996,8 @@ def update_sales_order(
                     item_nama=d.get("item_nama"),
                     item_satuan=d.get("item_satuan"),
                     harga=Decimal(str(d["harga"])),
-                    qty=int(d["qty"]),
+                    # === Update #093 — qty DESIMAL: int → safe_decimal. ===
+                qty=safe_decimal(d["qty"]),
                     diskon=safe_decimal(d.get("diskon")),
                     sub_total=Decimal(str(d.get("sub_total", 0))),
                     satuan_id=d.get("satuan_id"),
@@ -1091,7 +1095,8 @@ def _so_fully_delivered(db: Session, so: SalesOrder) -> bool:
     """
     goods_lines = [
         d for d in (so.details or [])
-        if d.barang_id is not None and int(d.qty or 0) > 0
+        # === Update #093 — qty DESIMAL (tanpa cast int). ===
+        if d.barang_id is not None and (d.qty or 0) > 0
     ]
     if not goods_lines:
         return True
@@ -1112,7 +1117,7 @@ def _so_fully_delivered(db: Session, so: SalesOrder) -> bool:
         .all()
     )
     return all(
-        int(delivered.get(d.id, 0) or 0) >= int(d.qty or 0)
+        (delivered.get(d.id, 0) or 0) >= (d.qty or 0)
         for d in goods_lines
     )
 
@@ -1367,7 +1372,8 @@ def create_sales_invoice(
         total_diskon = Decimal("0")
         for d in details_data:
             harga = safe_decimal(d.get("harga"))
-            qty = safe_int(d.get("qty"))
+            # === Update #093 — qty DESIMAL: safe_int → safe_decimal. ===
+            qty = safe_decimal(d.get("qty"))
             diskon = safe_decimal(d.get("diskon"))
             line_total = harga * qty
             diskon_nilai = line_total * diskon / Decimal("100")
@@ -1431,7 +1437,7 @@ def create_sales_invoice(
             # harus 0 < x ≤ Σ gross baris (harga × qty).
             dp_final = safe_decimal(dp_pelunasan)
             gross_total = sum(
-                (safe_decimal(d.get("harga")) * safe_int(d.get("qty")) for d in details_data),
+                (safe_decimal(d.get("harga")) * safe_decimal(d.get("qty")) for d in details_data),
                 Decimal("0"),
             )
             if dp_final > gross_total + Decimal("0.005"):
@@ -1494,7 +1500,8 @@ def create_sales_invoice(
                 item_nama=d.get("item_nama"),
                 item_satuan=d.get("item_satuan"),
                 harga=Decimal(str(d["harga"])),
-                qty=int(d["qty"]),
+                # === Update #093 — qty DESIMAL: int → safe_decimal. ===
+                qty=safe_decimal(d["qty"]),
                 diskon=safe_decimal(d.get("diskon")),
                 sub_total=Decimal(str(d["sub_total"])),
                 # === Update #042 — dp per-baris dihapus: porsi DP/Pelunasan
@@ -1591,7 +1598,7 @@ def update_sales_invoice(
                 {"harga": d.harga, "qty": d.qty} for d in (db_obj.details or [])
             ]
             gross_total = sum(
-                (safe_decimal(r.get("harga")) * safe_int(r.get("qty")) for r in rows),
+                (safe_decimal(r.get("harga")) * safe_decimal(r.get("qty")) for r in rows),
                 Decimal("0"),
             )
             if dp_val > gross_total + Decimal("0.005"):
@@ -1681,7 +1688,8 @@ def update_sales_invoice(
                 item_nama=d.get("item_nama"),
                 item_satuan=d.get("item_satuan"),
                 harga=Decimal(str(d["harga"])),
-                qty=int(d["qty"]),
+                # === Update #093 — qty DESIMAL: int → safe_decimal. ===
+                qty=safe_decimal(d["qty"]),
                 diskon=safe_decimal(d.get("diskon")),
                 sub_total=Decimal(str(d.get("sub_total", 0))),
                 # === Update #042 — dp per-baris DIHAPUS; porsi DP/Pelunasan
@@ -1813,7 +1821,8 @@ def create_sales_retur(
         sub_total = Decimal("0")
         for d in details_data:
             harga = safe_decimal(d.get("harga"))
-            qty = safe_int(d.get("qty"))
+            # === Update #093 — qty DESIMAL: safe_int → safe_decimal. ===
+            qty = safe_decimal(d.get("qty"))
             line_total = harga * qty
             sub_total += line_total
             d["sub_total"] = line_total
@@ -1861,7 +1870,8 @@ def create_sales_retur(
                 sales_retur_id=retur.id,
                 barang_id=d["barang_id"],
                 harga=Decimal(str(d["harga"])),
-                qty=int(d["qty"]),
+                # === Update #093 — qty DESIMAL: int → safe_decimal. ===
+                qty=safe_decimal(d["qty"]),
                 sub_total=Decimal(str(d["sub_total"])),
                 # === Phase 4 — source-line trace (Roadmap §16) ===
                 sales_invoice_detail_id=d.get("sales_invoice_detail_id"),
@@ -2100,7 +2110,8 @@ def create_pengiriman(
                     f"({sod.barang.kode if sod.barang else sod.barang_id}). "
                     f"Pengiriman {no_surat_jalan} dibatalkan."
                 )
-            so_qty_map[sod_id] += int(d["qty"])
+            # === Update #093 — qty DESIMAL (tanpa cast int). ===
+            so_qty_map[sod_id] += safe_decimal(d["qty"])
             # === Update #066 — snapshot harga/diskon line SO untuk kolom
             # nominal DO (fallback bila payload FE tidak membawa nilai;
             # prioritas tetap nilai eksplisit dari form). ===
@@ -2143,7 +2154,8 @@ def create_pengiriman(
                 barang_id=d.get("barang_id"),
                 item_nama=d.get("item_nama"),
                 item_satuan=d.get("item_satuan"),
-                qty=int(d["qty"]),
+                # === Update #093 — qty DESIMAL: int → safe_decimal. ===
+                qty=safe_decimal(d["qty"]),
                 satuan_id=d.get("satuan_id"),
                 sales_order_detail_id=d.get("sales_order_detail_id"),
                 # === Update #066 — snapshot harga/diskon (kolom nominal DO):
@@ -2259,7 +2271,8 @@ def _refresh_fulfillment_status(db: Session, sales_order_id: UUID) -> None:
 
     fully = partly = 0
     for sod_id, qty in detail_rows:
-        delivered_qty = int(delivered.get(sod_id, 0) or 0)
+        # === Update #093 — qty DESIMAL (tanpa cast int). ===
+        delivered_qty = delivered.get(sod_id, 0) or 0
         if delivered_qty <= 0:
             continue
         if delivered_qty < qty:
@@ -2490,7 +2503,8 @@ def post_sales_invoice(db: Session, inv, created_by):
     # balance: D Piutang = grand_total = dp + PPN + biaya − PPh23). ===
     dp_mode = safe_decimal(getattr(inv, "dp_pelunasan", 0) or 0) > 0
     for d in inv.details:
-        gross = safe_decimal(d.harga) * safe_int(d.qty)
+        # === Update #093 — qty DESIMAL: safe_int → safe_decimal. ===
+        gross = safe_decimal(d.harga) * safe_decimal(d.qty)
         d_net = safe_decimal(d.sub_total)
         if not dp_mode:
             line_discount_total += (gross - d_net)

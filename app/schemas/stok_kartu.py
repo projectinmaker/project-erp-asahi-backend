@@ -41,17 +41,20 @@ class StokKartuEntryResponse(BaseSchema):
     keterangan: Optional[str] = None
 
     # MASUK
-    masuk_qty: int = 0
+    # === Update #093 — qty DESIMAL (mirror kolom stok Numeric(18,3)). ===
+    masuk_qty: Decimal = Decimal("0")
     masuk_harga: Decimal = Decimal("0")
     masuk_total: Decimal = Decimal("0")
 
     # KELUAR
-    keluar_qty: int = 0
+    # === Update #093 — qty DESIMAL (mirror kolom stok Numeric(18,3)). ===
+    keluar_qty: Decimal = Decimal("0")
     keluar_harga: Decimal = Decimal("0")
     keluar_total: Decimal = Decimal("0")
 
     # SALDO
-    saldo_qty: int = 0
+    # === Update #093 — qty DESIMAL (mirror kolom stok Numeric(18,3)). ===
+    saldo_qty: Decimal = Decimal("0")
     saldo_harga: Decimal = Decimal("0")
     saldo_total: Decimal = Decimal("0")
     saldo_tersedia: bool = True
@@ -67,7 +70,8 @@ class StokKartuLayerInfo(BaseSchema):
     """Info satu layer FIFO/FEFO."""
     id: UUID
     harga_satuan: Decimal
-    qty_sisa: int
+    # === Update #093 — qty DESIMAL (mirror kolom stok Numeric(18,3)). ===
+    qty_sisa: Decimal
     total_nilai: Decimal
     tanggal_masuk: datetime
     tanggal_kedaluwarsa: Optional[date] = None
@@ -81,8 +85,8 @@ class StokKartuSummaryResponse(BaseSchema):
     barang_nama: str
     metode_valuasi: str
 
-    # Posisi stok saat ini
-    stok_qty: int
+    # === Update #093 — qty DESIMAL (mirror kolom stok Numeric(18,3)). ===
+    stok_qty: Decimal
     harga_pokok: Decimal
     total_nilai: Decimal
 

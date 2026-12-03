@@ -71,7 +71,8 @@ def get_inventory_value_widget(
         db.query(func.coalesce(func.sum(StockBalance.qty), 0))
         .scalar()
     )
-    total_qty = int(total_qty or 0)
+    # === Update #093 — qty DESIMAL (SUM StockBalance.qty Numeric). ===
+    total_qty = Decimal(str(total_qty or 0))
 
     # Count unique barang with stock > 0
     barang_count = (

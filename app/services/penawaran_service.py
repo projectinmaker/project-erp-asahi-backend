@@ -79,7 +79,8 @@ def _normalize_details(details_data: list) -> None:
     for d in details_data:
         d["sub_total"] = _hitung_sub_total_line(
             safe_decimal(d.get("harga")),
-            safe_int(d.get("qty")),
+            # === Update #093 — qty DESIMAL: safe_int → safe_decimal. ===
+            safe_decimal(d.get("qty")),
             safe_decimal(d.get("diskon")),
         )
 
@@ -420,7 +421,8 @@ def create_penawaran(
                 item_nama=d.get("item_nama"),
                 item_satuan=d.get("item_satuan"),
                 satuan_id=d.get("satuan_id"),
-                qty=safe_int(d.get("qty")),
+                # === Update #093 — qty DESIMAL: safe_int → safe_decimal. ===
+                qty=safe_decimal(d.get("qty")),
                 harga=safe_decimal(d.get("harga")),
                 diskon=safe_decimal(d.get("diskon")),
                 sub_total=safe_decimal(d.get("sub_total")),
@@ -557,7 +559,8 @@ def update_penawaran(
                 item_nama=d.get("item_nama"),
                 item_satuan=d.get("item_satuan"),
                 satuan_id=d.get("satuan_id"),
-                qty=safe_int(d.get("qty")),
+                # === Update #093 — qty DESIMAL: safe_int → safe_decimal. ===
+                qty=safe_decimal(d.get("qty")),
                 harga=safe_decimal(d.get("harga")),
                 diskon=safe_decimal(d.get("diskon")),
                 sub_total=safe_decimal(d.get("sub_total")),
@@ -831,7 +834,8 @@ def create_revisi(
                 item_nama=d.get("item_nama"),
                 item_satuan=d.get("item_satuan"),
                 satuan_id=d.get("satuan_id"),
-                qty=safe_int(d.get("qty")),
+                # === Update #093 — qty DESIMAL: safe_int → safe_decimal. ===
+                qty=safe_decimal(d.get("qty")),
                 harga=safe_decimal(d.get("harga")),
                 diskon=safe_decimal(d.get("diskon")),
                 sub_total=safe_decimal(d.get("sub_total")),

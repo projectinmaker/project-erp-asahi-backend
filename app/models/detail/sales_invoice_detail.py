@@ -18,7 +18,8 @@ class SalesInvoiceDetail(BaseModel, BaseMixin):
     item_nama = Column(String(200), nullable=True)
     item_satuan = Column(String(50), nullable=True)
     harga = Column(Numeric(18, 2), default=0, nullable=False)
-    qty = Column(Integer, default=0, nullable=False)
+    # === Update #093 — qty DESIMAL (Numeric(18,3); semula Integer). ===
+    qty = Column(Numeric(18, 3), default=0, nullable=False)
     diskon = Column(Numeric(5, 2), default=0, nullable=True)
     sub_total = Column(Numeric(18, 2), default=0, nullable=False)
     # === Update #042 — kolom `dp` per-baris DI-DROP: nilai yang ditagih

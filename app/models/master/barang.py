@@ -83,7 +83,9 @@ class Barang(BaseModel, BaseMixin):
     # === Operational fields ===
     harga_pokok = Column(Numeric(18, 2), default=0, nullable=False)
     harga_jual = Column(Numeric(18, 2), default=0, nullable=False)
-    stok = Column(Integer, default=0, nullable=False)
+    # === Update #093 — stok DESIMAL (Numeric(18,3); semula Integer) —
+    #     mendukung qty desimal di dokumen Penjualan (mis. kirim 0.1). ===
+    stok = Column(Numeric(18, 3), default=0, nullable=False)
     stok_minimum = Column(Integer, default=0, nullable=False)
 
     # === LEGACY (akan di-drop di Phase berikutnya) ===

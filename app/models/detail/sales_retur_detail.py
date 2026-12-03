@@ -11,7 +11,8 @@ class SalesReturDetail(BaseModel, BaseMixin):
     sales_retur_id = Column(UUID(as_uuid=True), ForeignKey("sales_retur.id"), nullable=False)
     barang_id = Column(UUID(as_uuid=True), ForeignKey("barang.id"), nullable=False)
     harga = Column(Numeric(18, 2), default=0, nullable=False)
-    qty = Column(Integer, default=0, nullable=False)
+    # === Update #093 — qty DESIMAL (Numeric(18,3); semula Integer). ===
+    qty = Column(Numeric(18, 3), default=0, nullable=False)
     sub_total = Column(Numeric(18, 2), default=0, nullable=False)
 
     # === NEW Phase 4 — Source-line trace (Roadmap §16: "Sales Return: invoice_detail_id, delivery_detail_id") ===
