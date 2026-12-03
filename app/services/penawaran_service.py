@@ -23,8 +23,9 @@ TANPA workflow:
 - update_penawaran: hanya status DRAFT; full update header + replace details + biaya.
   Pelanggan tidak bisa diganti (bagian dari identitas nomor Quotation) —
   buat penawaran baru untuk pelanggan berbeda.
-- convert_to_so: konversi jadi Sales Order (create_sales_order + direct_complete
-  force — SO langsung final untuk semua user, tanpa workflow), lalu penawaran
+- convert_to_so: konversi jadi Sales Order (create_sales_order; === Update
+  #094 — SO hasil konversi berhenti di DRAFT, tidak lagi langsung final;
+  finalisasi lewat POST /sales-order/{id}/finalize ===), lalu penawaran
   menjadi SELESAI.
 - Update #032 — REPEAT ORDER + REVISI:
   * Penawaran SELESAI tetap bisa dipakai lagi membuat SO baru (repeat order);
@@ -597,9 +598,10 @@ def convert_to_so(db: Session, penawaran_id: UUID, user):
       Update #032 — REPEAT ORDER: penawaran SELESAI tetap bisa dikonversi
       LAGI (SO baru dengan nomor SO sendiri); penawaran tidak "hangus".
       DIREVISI (sudah digantikan revisi lebih baru) dan DIBATALKAN ditolak.
-    - SO dibuat lewat create_sales_order lalu difinalisasi dengan
-      workflow_service.direct_complete FORCE=True (Update #031: SO langsung
-      final tanpa langkah approval untuk SEMUA user — bukan hanya admin).
+    - === Update #094 — SO dibuat lewat create_sales_order dan BERHENTI DI
+      DRAFT (paritas jalur form; finalisasi otomatis direct_complete #031
+      dihapus). User memfinalisasi lewat POST /sales-order/{id}/finalize
+      (tombol "Finalisasi" di daftar SO). ===
     - Copy: tanggal = now, pelanggan, syarat_bayar, alamat_pengiriman,
       keterangan = "Dari Penawaran {no}" (+ keterangan lama), diskon_global,
       details (harga/qty/diskon/satuan), biaya_tambahan.
@@ -620,7 +622,9 @@ def convert_to_so(db: Session, penawaran_id: UUID, user):
     — hasil sama; termin tetap tidak bisa diatur lewat endpoint ini). Kenaikan
     status penawaran kini juga ditangani di create_sales_order (jalur form).
     """
-    from app.services import penjualan_service, workflow_service
+    # === Update #094 — import workflow_service tidak diperlukan lagi di sini
+    # (finalisasi SO kini lewat endpoint /sales-order/{id}/finalize). ===
+    from app.services import penjualan_service
 
     penawaran = get_penawaran_by_id(db, penawaran_id)
     if penawaran is None:
@@ -688,11 +692,10 @@ def convert_to_so(db: Session, penawaran_id: UUID, user):
         penawaran_id=penawaran.id,
     )
 
-    # === Update #071 — finalisasi mengikuti konfigurasi persetujuan
-    # (Preferensi ▸ Persetujuan); jenis sales_order belum diekspos
-    # konfigurasi → perilaku tetap seperti #031: SO langsung jadi untuk
-    # semua user (order terminal APPROVED, tanpa posting jurnal). ===
-    workflow_service.direct_complete(db, user, "sales_order", so.id)
+    # === Update #094 — finalisasi otomatis SO (direct_complete #031/#071)
+    # DIHAPUS: SO hasil konversi berhenti di DRAFT, sama seperti jalur form.
+    # User memfinalisasi lewat POST /sales-order/{id}/finalize (tombol
+    # "Finalisasi" di daftar SO) bila sudah yakin. ===
 
     # Update #032 — status: DRAFT → SELESAI saat PERTAMA dipakai; SELESAI
     # tetap SELESAI (repeat order — pemakaian berikutnya tidak mengubah apa pun).
@@ -705,7 +708,7 @@ def convert_to_so(db: Session, penawaran_id: UUID, user):
         f"Penawaran {penawaran.no_penawaran}"
         # === Update #087 — label tampilan "Rev. N" = revisi_ke − 1. ===
         + (f" Rev. {penawaran.revisi_ke - 1}" if (penawaran.revisi_ke or 1) > 1 else "")
-        + f" converted to SalesOrder {so.no_pesanan}"
+        + f" converted to SalesOrder {so.no_pesanan} (DRAFT — menunggu finalisasi #094)"
     )
     return so
 

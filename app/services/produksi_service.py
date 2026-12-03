@@ -32,7 +32,8 @@ from sqlalchemy.orm import Session, joinedload
 from app.models.master.barang import Barang  # Hotfix #038: class-bound utk joinedload satuan
 from app.models.master.pelanggan import Pelanggan
 from app.models.master.supplier import Supplier
-from app.models.transaksi.penjualan.sales_order import SalesOrder
+# === Update #094 — + StatusPenjualan (filter SO DRAFT di opsi ROP). ===
+from app.models.transaksi.penjualan.sales_order import SalesOrder, StatusPenjualan
 from app.models.transaksi.produksi.request_order_part import (
     RequestOrderPart, RequestOrderPartItem, StatusRequestOrderPart,
 )
@@ -447,11 +448,22 @@ def get_request_order_part_options(db: Session, limit_so: int = 200, limit_baran
     Update #037: + daftar barang master AKTIF — dipakai picker master per
     baris part (kolom picker DIHAPUS dari form di #085; data tetap
     dikirim demi kompatibilitas API — tidak dimuat form baru).
+
+    === Update #094 — SO DRAFT tidak lagi ditawarkan (paritas
+    /penjualan/sales-order/tersedia #068): SO kini berhenti di DRAFT saat
+    disimpan (draft-first) dan baru "layak ditarik" modul lain setelah
+    difinalisasi (tombol Finalisasi di daftar SO). ROP mewakili permintaan
+    part untuk pesanan yang SUDAH dikonfirmasi — pilih SO final. ROP lama
+    yang menaut SO tertentu tetap utuh (hanya pilihan baru yang difilter). ===
     """
     sos = (
         db.query(SalesOrder)
         .options(joinedload(SalesOrder.pelanggan))
-        .filter(SalesOrder.status != "DIBATALKAN")
+        .filter(
+            SalesOrder.status.notin_(
+                [StatusPenjualan.DIBATALKAN, StatusPenjualan.DRAFT]
+            )
+        )
         .order_by(SalesOrder.tanggal.desc())
         .limit(limit_so)
         .all()

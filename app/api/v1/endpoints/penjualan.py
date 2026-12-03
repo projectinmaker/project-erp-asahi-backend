@@ -147,10 +147,11 @@ def get_sales_order_tersedia(
     kini ditambah info sisanya). Field opsional — konsumen lama aman.
     Untuk mode pengiriman sisaNilai = null.
 
-    === Update #068 — SO DRAFT tidak ditawarkan lagi (semua mode). SO hasil
-    form pada dasarnya langsung final (#031 direct_complete force); SO DRAFT
-    hanya tersisa bila finalisasi saat pembuatan gagal — selama belum final,
-    datanya belum layak ditarik ke Pengiriman/Invoice. SO yang sedang dipakai
+    === Update #068 — SO DRAFT tidak ditawarkan lagi (semua mode). === Update
+    #094 — SO kini memang disimpan DRAFT dulu (draft-first) dan menunggu
+    tombol "Finalisasi" (POST /sales-order/{id}/finalize) — selama belum
+    final, datanya belum layak ditarik ke Pengiriman/Invoice (filter ini
+    justru kini menjadi guard utama alur draft-first). SO yang sedang dipakai
     form edit tetap tampil lewat pola re-insert existing di FE. Paritas
     /pembelian/purchase-order/tersedia #068. ===
     """
@@ -293,8 +294,12 @@ def create_sales_order(
 ):
     """Buat Sales Order baru.
 
-    Update #031: SO LANGSUNG JADI tanpa workflow — finalisasi dipaksa untuk
-    semua user (bukan hanya admin). Pembayaran termin (baris nominal) opsional.
+    === Update #094 — SO TIDAK LAGI AUTO-FINALISASI saat dibuat (mirror PO
+    #076). SO berhenti di DRAFT; user memfinalisasi lewat tombol
+    "Finalisasi" (POST /sales-order/{id}/finalize) setelah yakin. Selama
+    DRAFT, SO bisa diedit berkali-kali dan tidak ditawarkan di dropdown
+    Pengiriman/Invoice (guard #068). Pembayaran termin (baris nominal)
+    opsional (fitur termin sendiri sudah dihapus #040). ===
     """
     try:
         details_data = [d.model_dump() for d in data_in.details]
@@ -330,11 +335,10 @@ def create_sales_order(
             # dinaikkan & junction dibuat per sumber. ===
             penawaran_ids=list(data_in.penawaran_ids or []),
         )
-        # === Update #071 — SO final mengikuti konfigurasi persetujuan
-        # (Preferensi ▸ Persetujuan); jenis sales_order belum diekspos
-        # konfigurasi → perilaku tetap seperti #031: langsung final untuk
-        # semua user; order berhenti di APPROVED (terminal, tanpa jurnal). ===
-        workflow_service.direct_complete(db, current_user, 'sales_order', obj.id)
+        # === Update #094 — finalisasi otomatis (direct_complete #031/#071)
+        # DIHAPUS: SO tersimpan sebagai DRAFT. Finalisasi = langkah eksplisit
+        # user lewat POST /sales-order/{id}/finalize (mengikuti konfigurasi
+        # persetujuan bila suatu saat diaktifkan). ===
         db.refresh(obj)
         return obj
     except ValueError as e:
@@ -460,6 +464,45 @@ def update_sales_order(
     update_data = _service_kwargs(svc.update_sales_order, data_in.model_dump(exclude_unset=True))
     try:
         return svc.update_sales_order(db, db_obj=item, **update_data)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/sales-order/{so_id}/finalize", response_model=SalesOrderResponse)
+def finalize_sales_order(
+    so_id: UUID,
+    db: Session = Depends(get_current_db),
+    current_user: Pengguna = Depends(get_current_user),
+):
+    """=== Update #094 — Finalisasi Sales Order (DRAFT → final). ===
+
+    SO kini berhenti di DRAFT saat dibuat/diedit (mirror PO #076 — keputusan
+    user: "SO jangan langsung dibuat final, setelah disimpan draft dulu").
+    Tombol "Finalisasi" di daftar SO memanggil endpoint ini:
+
+    - Persetujuan Sales Order NON-AKTIF (default) → langsung final
+      (DIPROSES) dalam satu panggilan.
+    - Persetujuan AKTIF (Preferensi ▸ Persetujuan) → masuk antrean approval
+      (PENDING) — menunggu approver.
+
+    Bonus: SO DRAFT lama yang "nyangkut" (finalisasi saat create gagal
+    sebelum #094 — tidak pernah bisa difinalisasi) kini bisa diselesaikan
+    lewat tombol ini.
+
+    Idempotent terhadap SO yang sudah final (tidak error).
+    """
+    item = svc.get_sales_order_by_id(db, so_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Sales Order tidak ditemukan")
+    if item.status in (StatusPenjualan.SELESAI, StatusPenjualan.DIBATALKAN):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Sales Order berstatus {item.status.value} tidak bisa difinalisasi",
+        )
+    try:
+        workflow_service.direct_complete(db, current_user, 'sales_order', so_id)
+        db.refresh(item)
+        return item
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1604,8 +1647,10 @@ def convert_penawaran_to_sales_order(
       penawaran tidak "hangus"). DIREVISI/DIBATALKAN → 400.
     - Item BEBAS diteruskan ke SO sebagai item bebas (tanpa membuat master
       barang — Update #032; perilaku #031 yang auto-create DIHAPUS).
-    - SO dibuat + difinalisasi (langsung APPROVED tanpa approval), dan
-      SO di-link ke penawaran (penawaran_id).
+    - === Update #094 — SO hasil konversi kini berhenti di DRAFT (tidak lagi
+      langsung difinalisasi; paritas jalur form). Finalisasi lewat POST
+      /sales-order/{id}/finalize. SO tetap di-link ke penawaran
+      (penawaran_id) dan penawaran tetap dinaikkan ke SELESAI. ===
     - Return: {"salesOrderId": str, "noPesanan": str}.
     """
     try:

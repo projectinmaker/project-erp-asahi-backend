@@ -59,10 +59,12 @@ EXECUTABLE = {
 
 
 # === Update #045 — sinkronisasi kolom status dokumen ORDER saat finalisasi ===
-# SO/PO yang dibuat lewat form langsung difinalisasi (auto-final direct_complete /
-# approve manual) — kolom ``status`` ikut dinaikkan ke DIPROSES agar badge di
-# daftar dokumen tidak lagi "Draft" untuk dokumen yang sudah jadi. ROP → PO
-# draft (tanpa finalisasi) TETAP DRAFT sampai diedit & disimpan (Update #043).
+# SO/PO difinalisasi lewat direct_complete (auto-final) / approve manual —
+# kolom ``status`` ikut dinaikkan ke DIPROSES agar badge di daftar dokumen
+# tidak lagi "Draft" untuk dokumen yang sudah jadi. === Update #094 — SO kini
+# BERHENTI di DRAFT saat dibuat (draft-first; finalisasi = tombol "Finalisasi"
+# → POST /sales-order/{id}/finalize); PO sejak #076 sama (finalisasi eksplisit).
+# ROP → PO draft (tanpa finalisasi) TETAP DRAFT sampai difinalisasi (Update #043). ===
 ORDER_STATUS_SYNC = {'sales_order', 'purchase_order'}
 
 
