@@ -71,8 +71,10 @@ def _service_kwargs(fn, data: dict) -> dict:
     """Saring field payload agar hanya parameter yang diterima service yang diteruskan.
 
     Mencegah HTTP 500 (TypeError) ketika schema menerima field yang tidak
-    didukung signature service (mis. details/customer_po_*/currency pada PUT).
-    Field tak didukung diabaikan secara diam-diam (update header-only).
+    didukung signature service. Field tak didukung di-drop di sini —
+    === Update #095: ``customer_po_*``/``currency`` pada PUT sales-order
+    kini TIDAK lagi hilang diam-diam; keduanya ditangani eksplisit oleh
+    endpoint ``update_sales_order`` setelah service update sukses. ===
     """
     import inspect
     params = inspect.signature(fn).parameters
@@ -454,18 +456,59 @@ def update_sales_order(
     === Update #077 — field ``details`` kini DIPROSES service (sebelumnya
     header-only dan details diabaikan diam-diam): mengganti seluruh baris
     barang bila belum ada DO/invoice yang menaut barisnya (mirror PUT
-    purchase-order). Field schema lain yang tidak didukung service
-    (customer_po_*/currency) tetap diabaikan. ===
+    purchase-order). ===
+
+    === Update #095 — header Phase B (customer_po_number / customer_po_date /
+    currency) kini benar-benar TERSIMPAN saat edit. Sebelumnya field ini
+    diterima schema Pydantic tapi di-drop ``_service_kwargs`` karena signature
+    ``svc.update_sales_order`` tidak memilikinya → perubahan No/Tgl PO
+    pelanggan & mata uang "hilang" setelah simpan (response masih memuat
+    nilai lama) → form FE memverifikasi round-trip dan memunculkan popup
+    "server belum menyimpan perubahan pada: Customer PO Number".
+
+    Ketiga field kini diterapkan endpoint SETELAH service update sukses —
+    guard service (status dokumen, periode ditutup, dsb.) tetap jalan
+    lebih dulu; bila service menolak, tidak ada yang berubah. Lalu commit +
+    refresh supaya response memuat nilai baru (verifikasi FE lolos). ===
     """
     item = svc.get_sales_order_by_id(db, so_id)
     if not item:
         raise HTTPException(status_code=404, detail="Sales Order tidak ditemukan")
 
-    update_data = _service_kwargs(svc.update_sales_order, data_in.model_dump(exclude_unset=True))
+    raw_update = data_in.model_dump(exclude_unset=True)
+    update_data = _service_kwargs(svc.update_sales_order, raw_update)
     try:
-        return svc.update_sales_order(db, db_obj=item, **update_data)
+        updated = svc.update_sales_order(db, db_obj=item, **update_data)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+    # === Update #095 — terapkan header Phase B yang di-drop _service_kwargs
+    # (tidak ada di signature svc.update_sales_order). Hanya field yang
+    # EKSPLISIT dikirim payload (exclude_unset) dan nilainya benar-benar
+    # berbeda yang disentuh; string kosong/null dinormalkan ke NULL — mirror
+    # perilaku create (FE mengirim null untuk isian kosong, bukan ""). ===
+    phase_b_changes = {}
+    if "customer_po_number" in raw_update:
+        new_po = (raw_update["customer_po_number"] or "").strip() or None
+        if (getattr(updated, "customer_po_number", None) or None) != new_po:
+            phase_b_changes["customer_po_number"] = new_po
+    if "customer_po_date" in raw_update:
+        new_po_date = raw_update["customer_po_date"] or None
+        if (getattr(updated, "customer_po_date", None) or None) != new_po_date:
+            phase_b_changes["customer_po_date"] = new_po_date
+    if "currency" in raw_update:
+        new_currency = (raw_update["currency"] or "").strip() or None
+        # Kolom currency non-NULL default 'IDR' — payload kosong/null
+        # diabaikan (dropdown FE selalu punya nilai; mengosongkan mata
+        # uang bukan operasi yang valid).
+        if new_currency and (getattr(updated, "currency", None) or None) != new_currency:
+            phase_b_changes["currency"] = new_currency
+    if phase_b_changes:
+        for field_name, field_value in phase_b_changes.items():
+            setattr(updated, field_name, field_value)
+        db.commit()
+        db.refresh(updated)
+    return updated
 
 
 @router.post("/sales-order/{so_id}/finalize", response_model=SalesOrderResponse)
