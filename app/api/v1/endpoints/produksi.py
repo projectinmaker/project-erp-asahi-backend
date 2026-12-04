@@ -108,8 +108,9 @@ def request_order_part_import_template(
 ):
     """=== Update #076 — template Excel import item form ROP. ===
 
-    Kolom: ID PART (wajib), DESCRIPTION (wajib), MATERIAL (opsional),
-    QTY (wajib). Pencocokan kolom berdasar NAMA header — urutan bebas.
+    Kolom: ID PART, DESCRIPTION, MATERIAL, QTY. === Update #096 — SEMUA
+    kolom kini OPSIONAL (isian kosong lolos; QTY kosong dianggap 1). ===
+    Pencocokan kolom berdasar NAMA header — urutan bebas.
     """
     from app.services.excel_service import (
         workbook_from_rows, add_instructions_sheet, workbook_to_stream,
@@ -122,10 +123,10 @@ def request_order_part_import_template(
     )
     add_instructions_sheet(wb, [
         ["Kolom", "Wajib", "Tipe Data", "Keterangan"],
-        ["ID PART", "Ya", "Teks", "Kode part (mis. dari drawing/BOM)"],
-        ["DESCRIPTION", "Ya", "Teks", "Deskripsi part"],
+        ["ID PART", "Tidak", "Teks", "Kode part (mis. dari drawing/BOM); boleh kosong"],
+        ["DESCRIPTION", "Tidak", "Teks", "Deskripsi part; boleh kosong"],
         ["MATERIAL", "Tidak", "Teks", "Spesifikasi material"],
-        ["QTY", "Ya", "Angka", "Jumlah yang diminta"],
+        ["QTY", "Tidak", "Angka", "Jumlah yang diminta; kosong → dianggap 1 (bisa dikoreksi di form); negatif ditolak"],
     ])
     return StreamingResponse(
         workbook_to_stream(wb),
@@ -136,7 +137,7 @@ def request_order_part_import_template(
 
 @router.post("/request-order-part/import-parse", response_model=RequestOrderPartItemParseResult)
 def parse_request_order_part_import(
-    file: UploadFile = File(..., description="File Excel .xlsx (kolom: ID Part, Description, Material, QTY)"),
+    file: UploadFile = File(..., description="File Excel .xlsx (kolom: ID Part, Description, Material, QTY — semua opsional)"),
     db: Session = Depends(get_current_db),
     current_user: Pengguna = Depends(get_current_user),
 ):
@@ -146,16 +147,25 @@ def parse_request_order_part_import(
     untuk DITAMBAHKAN ke tabel item form (tanpa persist; form tetap
     disimpan user lewat tombol Simpan). Error per baris tidak membatalkan
     baris lain.
+
+    === Update #096 — SEMUA kolom kini OPSIONAL (permintaan user: kolom
+    kosong di template harus lolos — case: kolom DESCRIPTION kosong ditolak
+    "wajib diisi"). ID PART/DESCRIPTION/MATERIAL kosong → baris tetap
+    masuk (nilai kosong). QTY kosong → dianggap 1 (baris tetap masuk form,
+    tinggal dikoreksi); QTY negatif tetap ditolak (mirror validasi
+    service). Baris kosong sepenuhnya (semua kolom teks kosong) tetap
+    dilewati. Kolom header yang tidak ada di file juga tidak fatal — cukup
+    SATU kolom template yang dikenali, sisanya dibaca kosong. ===
     """
+    from decimal import Decimal as _Decimal
     from app.utils.excel_import import load_import_sheet, get_col, cell_str, cell_decimal
     content = file.file.read()
     header_map, rows = load_import_sheet(content)
-    required = {"id part": "ID PART", "description": "DESCRIPTION", "qty": "QTY"}
-    missing = [label for key, label in required.items() if key not in header_map]
-    if missing:
+    known = {"id part": "ID PART", "description": "DESCRIPTION", "material": "MATERIAL", "qty": "QTY"}
+    if not any(key in header_map for key in known):
         raise HTTPException(
             status_code=400,
-            detail=f"Kolom wajib tidak ditemukan: {', '.join(missing)} — gunakan template import",
+            detail="Tidak ada kolom template yang dikenali (ID PART / DESCRIPTION / MATERIAL / QTY) — gunakan template import",
         )
 
     result_rows = []
@@ -168,16 +178,16 @@ def parse_request_order_part_import(
             continue  # baris kosong sepenuhnya — dilewati
         label = f"Baris {idx}"
         try:
-            if not id_part:
-                raise ValueError("Kolom ID PART wajib diisi")
-            if not description:
-                raise ValueError("Kolom DESCRIPTION wajib diisi")
+            # === Update #096 — tanpa validasi "wajib" per kolom; QTY kosong
+            # → default 1, QTY negatif → error baris (baris lain tetap jalan). ===
             qty = cell_decimal(get_col(raw, header_map, "qty"))
-            if qty is None or qty <= 0:
-                raise ValueError("Kolom QTY wajib diisi (> 0)")
+            if qty is None:
+                qty = _Decimal("1")
+            if qty < 0:
+                raise ValueError("QTY tidak boleh negatif")
             result_rows.append({
-                "id_part": id_part,
-                "description": description,
+                "id_part": id_part or "",
+                "description": description or "",
                 "material": material,
                 "qty": qty,
             })
