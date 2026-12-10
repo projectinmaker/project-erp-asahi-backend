@@ -16,6 +16,10 @@ class TransferBank(BaseModel, BaseMixin):
     nilai_transfer = Column(Numeric(18, 2), default=0, nullable=False)
     biaya_transfer = Column(Numeric(18, 2), default=0, nullable=False)
     informasi = Column(Text, nullable=True)
+    # === Update #097 — PENERIMA: nama pihak yang menerima dana (field baru
+    # form Pindah Buku; tampil di cetakan Bukti Pindah Buku). Nullable —
+    # dokumen lama tanpa nilai tetap valid. ===
+    penerima = Column(String(255), nullable=True)
     auto_post_jurnal = Column(Boolean, default=False, nullable=False)  # Phase G: deprecated
     jurnal_umum_id = Column(UUID(as_uuid=True), ForeignKey("jurnal_umum.id"), nullable=True)
     status = Column(SQLEnum(StatusTransaksi), default=StatusTransaksi.DRAFT, nullable=False)

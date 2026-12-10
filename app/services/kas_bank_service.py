@@ -1002,6 +1002,8 @@ def create_transfer(
     nilai_transfer: Decimal,
     biaya_transfer: Decimal = Decimal("0"),
     informasi: Optional[str] = None,
+    # === Update #097 — PENERIMA (nama penerima dana; teks bebas opsional). ===
+    penerima: Optional[str] = None,
     auto_post_jurnal: bool = False,
     created_by: UUID = None,
 ) -> TransferBank:
@@ -1046,6 +1048,8 @@ def create_transfer(
             nilai_transfer=nilai_transfer,
             biaya_transfer=biaya_transfer,
             informasi=informasi,
+            # === Update #097 — penerima: trim; kosong → NULL. ===
+            penerima=(penerima or "").strip() or None,
             auto_post_jurnal=auto_post_jurnal,
             status=StatusTransaksi.SELESAI if auto_post_jurnal else StatusTransaksi.DRAFT,
             created_by=created_by,
@@ -1081,6 +1085,9 @@ def update_transfer(
     nilai_transfer: Optional[Decimal] = None,
     biaya_transfer: Optional[Decimal] = None,
     informasi: Optional[str] = None,
+    # === Update #097 — PENERIMA: None = tidak berubah; string (termasuk
+    # kosong "") = SET nilai — "" di-strip → NULL (mengosongkan). ===
+    penerima: Optional[str] = None,
     auto_post_jurnal: Optional[bool] = None,
 ) -> TransferBank:
     """Update data transfer."""
@@ -1101,6 +1108,8 @@ def update_transfer(
         db_obj.biaya_transfer = biaya_transfer
     if informasi is not None:
         db_obj.informasi = informasi
+    if penerima is not None:
+        db_obj.penerima = penerima.strip() or None
     if auto_post_jurnal is not None:
         db_obj.auto_post_jurnal = auto_post_jurnal
 

@@ -321,6 +321,9 @@ class TransferBankBase(BaseSchema):
     nilai_transfer: Decimal = Decimal("0")
     biaya_transfer: Decimal = Decimal("0")
     informasi: Optional[str] = None
+    # === Update #097 — PENERIMA: nama pihak yang menerima dana (opsional;
+    # dibawa ke cetakan Bukti Pindah Buku). ===
+    penerima: Optional[str] = None
     auto_post_jurnal: bool = False
 
 
@@ -335,6 +338,9 @@ class TransferBankUpdate(BaseSchema):
     nilai_transfer: Optional[Decimal] = None
     biaya_transfer: Optional[Decimal] = None
     informasi: Optional[str] = None
+    # === Update #097 — penerima: string kosong "" = KOSONGKAN nilai
+    # (service: `penerima.strip() or None`); tidak dikirim = tidak berubah. ===
+    penerima: Optional[str] = None
     auto_post_jurnal: Optional[bool] = None
 
 

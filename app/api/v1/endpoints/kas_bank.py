@@ -576,6 +576,8 @@ def create_transfer(
             nilai_transfer=data_in.nilai_transfer,
             biaya_transfer=data_in.biaya_transfer,
             informasi=data_in.informasi,
+            # === Update #097 — PENERIMA (nama penerima dana) diteruskan. ===
+            penerima=data_in.penerima,
             auto_post_jurnal=False,  # Posting requires approved workflow.
             created_by=current_user.id,
         )
@@ -639,7 +641,12 @@ def update_transfer(
     db: Session = Depends(get_current_db),
     current_user: Pengguna = Depends(get_current_user),
 ):
-    """Update data Pindah Buku."""
+    """Update data Pindah Buku.
+
+    === Update #097 — field PENERIMA ikut bisa diubah: dikirim string
+    kosong "" untuk mengosongkan (bukan null); tidak dikirim = tidak
+    berubah (exclude_unset). ===
+    """
     item = svc.get_transfer_by_id(db, transfer_id)
     if not item:
         raise HTTPException(status_code=404, detail="Pindah Buku tidak ditemukan")
