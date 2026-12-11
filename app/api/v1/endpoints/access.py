@@ -31,6 +31,9 @@ from app.services import access_service
 # === Update #074 — lama simpan log aktivitas (salinan CSV + purge). ===
 from app.services import log_retention_service
 from app.services.access_registry import REGISTRY_CODES, ROLE_TEMPLATES
+# === Update #100 — normalisasi waktu WIB (Asia/Jakarta) untuk createdAt
+# log audit + batas hari WIB pada filter tanggal. ===
+from app.utils.time_wib import to_wib, wib_day_bounds
 
 router = APIRouter()
 
@@ -362,18 +365,25 @@ def _audit_log_query(db: Session, *, search: Optional[str] = None,
         ))
     # === Update #074 — filter rentang tanggal 'YYYY-MM-DD' (inklusif):
     # dateFrom → awal hari, dateTo → akhir hari. ===
+    # === Update #100 — batas hari dihitung dalam WIB (aware) supaya
+    # baris jam 00:00–06:59 WIB tidak jatuh ke hari sebelumnya: sebelumnya
+    # datetime.combine(date, 00:00) naive dibaca sesi DB sebagai 00:00 UTC
+    # = 07:00 WIB, sehingga 7 jam pertama tiap hari WIB terhitung ke hari
+    # sebelumnya saat user memfilter menurut tanggal. ===
     if date_from:
         try:
             d = datetime.strptime(date_from, '%Y-%m-%d').date()
         except ValueError:
             raise HTTPException(400, 'Format tanggal harus YYYY-MM-DD')
-        query = query.filter(AccessAuditLog.created_at >= datetime.combine(d, dtime.min))
+        start_wib, _ = wib_day_bounds(d)
+        query = query.filter(AccessAuditLog.created_at >= start_wib)
     if date_to:
         try:
             d = datetime.strptime(date_to, '%Y-%m-%d').date()
         except ValueError:
             raise HTTPException(400, 'Format tanggal harus YYYY-MM-DD')
-        query = query.filter(AccessAuditLog.created_at <= datetime.combine(d, dtime.max))
+        _, end_wib = wib_day_bounds(d)
+        query = query.filter(AccessAuditLog.created_at <= end_wib)
     return query
 
 
@@ -458,7 +468,10 @@ def get_audit_logs(skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=2
         'targetUserId': r.target_user_id,
         'targetNama': users[r.target_user_id].nama_lengkap if r.target_user_id in users else None,
         'action': r.action, 'before': r.before, 'after': r.after,
-        'reason': r.reason, 'createdAt': r.created_at,
+        # === Update #100 — createdAt dinormalisasi ke WIB aware (ISO +07:00)
+        # supaya jam yang tampil di Log Aktivitas selalu WIB, bukan bergantung
+        # timezone browser / string naive dari DB. ===
+        'reason': r.reason, 'createdAt': to_wib(r.created_at),
     } for r in rows]
     # === Update #074 — key `stats` baru; key lama tetap utuh (kompatibel). ===
     return {
@@ -517,7 +530,9 @@ def export_audit_logs(search: Optional[str] = Query(default=None, description='C
         'targetUserId': r.target_user_id,
         'targetNama': users[r.target_user_id].nama_lengkap if r.target_user_id in users else None,
         'action': r.action, 'before': r.before, 'after': r.after,
-        'reason': r.reason, 'createdAt': r.created_at,
+        # === Update #100 — sama seperti daftar: createdAt WIB aware. CSV
+        # unduhan dibentuk frontend dari data ini dengan formatter WIB. ===
+        'reason': r.reason, 'createdAt': to_wib(r.created_at),
     } for r in rows]
     return {'data': data, 'total': total, 'truncated': truncated, 'maxRows': EXPORT_MAX_ROWS}
 

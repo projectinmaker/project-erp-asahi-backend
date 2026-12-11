@@ -29,7 +29,7 @@ import csv
 import json
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -39,6 +39,10 @@ from sqlalchemy.orm import Session
 from app.database import SessionLocal
 from app.models.master.access import AccessAuditLog
 from app.models.master.pengguna import Pengguna
+# === Update #100 — normalisasi WIB untuk nilai retensi (naive host-local
+# WIB → aware) + pembanding cutoff aware supaya filter SQL membandingkan
+# instant yang benar. ===
+from app.utils.time_wib import to_wib, to_wib_local
 
 # Pilihan retensi (dalam hari) yang diizinkan — 0 berarti "Selamanya".
 RETENTION_CHOICES = (0, 30, 60, 90, 180, 365)  # 0 = Selamanya
@@ -183,7 +187,8 @@ def _write_archive_csv(rows, cutoff: datetime) -> str:
             for r in rows:
                 writer.writerow([
                     r.id,
-                    r.created_at,
+                    # === Update #100 — kolom waktu salinan ditulis jam WIB. ===
+                    to_wib(r.created_at).isoformat() if r.created_at else '',
                     r.actor_id,
                     r.action,
                     r.target_user_id,
@@ -204,10 +209,16 @@ def retention_info(db: Session, user: Pengguna) -> dict:
         cutoff = None
         old_entries = 0
     else:
-        cutoff = datetime.now() - timedelta(days=days)
+        # === Update #100 — cutoff aware UTC (instant yang benar untuk
+        # pembanding SQL ke kolom timestamptz); ditampilkan sebagai jam
+        # dinding WIB. Sebelumnya datetime.now() naive (jam lokal server)
+        # dibandingkan sebagai UTC oleh sesi DB → batas usia bergeser 7 jam. ===
+        cutoff = to_wib(datetime.now(timezone.utc) - timedelta(days=days))
         old_entries = db.query(AccessAuditLog).filter(AccessAuditLog.created_at < cutoff).count()
     # Jadwal penghapusan berikutnya: 02:00 waktu server (konsisten dengan
     # perhitungan di start_scheduler).
+    # === Update #100 — dikirim aware WIB (ISO +07:00) supaya halaman log
+    # menampilkan jam 02:00 WIB dengan benar di browser zona apa pun. ===
     now = datetime.now()
     next_purge = now.replace(hour=2, minute=0, second=0, microsecond=0)
     if next_purge <= now:
@@ -221,10 +232,10 @@ def retention_info(db: Session, user: Pengguna) -> dict:
         'archiveEnabled': policy['archiveEnabled'],
         'cutoff': cutoff.isoformat() if cutoff else None,
         'oldEntries': old_entries,
-        'lastPurgeAt': policy['lastPurgeAt'].isoformat() if policy['lastPurgeAt'] else None,
+        'lastPurgeAt': to_wib_local(policy['lastPurgeAt']).isoformat() if policy['lastPurgeAt'] else None,
         'lastPurgeCount': policy['lastPurgeCount'],
         'lastPurgeArchive': policy['lastPurgeArchive'],
-        'nextPurgeAt': next_purge.isoformat(),
+        'nextPurgeAt': to_wib_local(next_purge).isoformat(),
         'totalEntries': db.query(AccessAuditLog).count(),
         'canManage': is_super or 'system.access.edit' in perms,
     }
@@ -253,7 +264,9 @@ def purge_now(db: Session, actor: Optional[Pengguna]) -> dict:
     policy = get_policy(db)
     if policy['retentionDays'] == 0:
         return {'deleted': 0, 'cutoff': None, 'archive': None, 'skipped': 'SELAMANYA'}
-    cutoff = datetime.now() - timedelta(days=policy['retentionDays'])
+    # === Update #100 — cutoff aware (instant benar untuk filter SQL) dan
+    # dikirim sebagai jam dinding WIB; sebelumnya naive lokal server. ===
+    cutoff = to_wib(datetime.now(timezone.utc) - timedelta(days=policy['retentionDays']))
     query = (
         db.query(AccessAuditLog)
         .filter(AccessAuditLog.created_at < cutoff)
