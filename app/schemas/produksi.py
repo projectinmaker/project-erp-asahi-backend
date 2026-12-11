@@ -84,8 +84,15 @@ class RequestOrderPartItemBase(BaseSchema):
 
 
 class RequestOrderPartItemCreate(RequestOrderPartItemBase):
-    """Item ROP untuk payload create/update. `no` di-renumber server-side."""
-    pass
+    """Item ROP untuk payload create/update. `no` di-renumber server-side.
+
+    === Update #099 — `id` BARIS ITEM SAAT UPDATE: payload yang membawa id
+    baris item yang sudah ada berarti UPDATE baris itu DI TEMPAT — ID baris
+    dipertahankan sehingga link PO detail (rop_item_id) dan hitungan
+    "dibelanjakan" modul Pembelian → Detail ROP tetap utuh saat ROP PROSES
+    diedit. Tanpa id = baris baru (ditambahkan). Create mengabaikan id. ===
+    """
+    id: Optional[UUID] = None
 
 
 class RequestOrderPartItemResponse(RequestOrderPartItemBase):
@@ -93,6 +100,10 @@ class RequestOrderPartItemResponse(RequestOrderPartItemBase):
     supplier: Optional[SupplierSimpleResponse] = None
     # Update #037 — info master barang (kode/nama/stok) per baris.
     barang: Optional[RopBarangInfoResponse] = None
+    # === Update #099 — qty yang sudah dibelanjakan PO aktif menaut baris ini
+    # (Σ qty baris PO non-BATAL dengan rop_item_id = baris ini). 0 = belum
+    # dibelanjakan. Dipakai form FE menandai baris yang tidak boleh dihapus. ===
+    dibeli_qty: Decimal = Decimal("0")
 
 
 # ==========================================

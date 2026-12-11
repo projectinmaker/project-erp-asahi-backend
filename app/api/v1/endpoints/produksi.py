@@ -354,6 +354,13 @@ def update_request_order_part(
     Semua user dengan akses modul Produksi (permission edit) boleh edit.
     Tiap simpan edit saat PROSES menaikkan revisi dokumen
     ("ROP ASI/2026/001" → "... Rev.1" → "... Rev.2", nomor dasar tetap).
+
+    === Update #099 — items kini PATCH PER-BARIS (aman untuk ROP PROSES
+    yang sebagian itemnya sudah dibelanjakan PO): baris payload yang
+    membawa `id` baris item → di-update di tempat (link PO rop_item_id
+    TERJAGA); baris tanpa `id` → ditambahkan; baris lama yang hilang →
+    dihapus hanya bila belum dibelanjakan PO aktif (sudah dibelanjakan →
+    400 dengan daftar baris yang ditolak). ===
     """
     item = svc.get_request_order_part_by_id(db, rop_id)
     if not item:

@@ -145,31 +145,104 @@ def _validate_items(db: Session, items: Optional[List[Dict[str, Any]]]) -> None:
             raise ValueError("Barang master yang dipilih pada baris part tidak ditemukan")
 
 
-def _replace_items(db: Session, rop: RequestOrderPart, items: List[Dict[str, Any]]) -> None:
-    """Ganti seluruh baris item (renumber urut mulai 1).
+def _merge_items(db: Session, rop: RequestOrderPart, items: List[Dict[str, Any]]) -> None:
+    """=== Update #099 — PATCH baris item per-baris (pengganti replace-total
+    saat ROP diedit; dipakai update_request_order_part). ===
 
-    Update #085 — auto-link master barang via ID PART SEBELUM simpan
-    (kolom picker master sudah tidak ada di form).
+    Payload baris yang membawa `id` baris item yang sudah ada → baris itu
+    DI-UPDATE di tempat — ID baris dipertahankan sehingga link PO detail
+    (rop_item_id) dan hitungan "dibelanjakan" modul Pembelian → Detail ROP
+    tetap utuh saat ROP PROSES (diterbitkan) diedit setelah sebagian item
+    dibelanjakan (case user: 100 item, 95 dibelanjakan, 5 menggantung).
+    Baris tanpa `id` (atau id tak dikenal/dipakai ganda) = baris BARU.
+
+    Baris lama yang TIDAK dikirim lagi:
+    - belum dibelanjakan PO aktif → dihapus;
+    - sudah dibelanjakan PO aktif → DITOLAK dengan pesan jelas (baris itu
+      harus tetap ada selama PO penautnya aktif).
+
+    Urutan `no` di-renumber sesuai urutan payload (mulai 1). Auto-link
+    master barang via ID PART tetap jalan (#085) untuk semua baris.
     """
     _autolink_barang_by_id_part(db, items)
     _validate_items(db, items)
-    rop.items = []  # cascade delete-orphan membersihkan baris lama
+
+    existing = {it.id: it for it in rop.items}
+    bought = _bought_qty_map(db, list(existing.keys())) if existing else {}
+
+    incoming_ids = set()
+    for it in items:
+        rid = it.get("id")
+        if rid is not None:
+            incoming_ids.add(rid)
+
+    # 1) Guard: baris lama yang hilang dari payload namun sudah dibelanjakan.
+    blocked = [
+        (old, bought.get(item_id, Decimal("0")))
+        for item_id, old in existing.items()
+        if item_id not in incoming_ids and bought.get(item_id, Decimal("0")) > 0
+    ]
+    if blocked:
+        detil = "; ".join(
+            f"no.{old.no} (ID PART '{old.id_part or '-'}', terbelanja {qty})"
+            for old, qty in blocked[:3]
+        )
+        if len(blocked) > 3:
+            detil += f"; …dan {len(blocked) - 3} baris lainnya"
+        raise ValueError(
+            "Baris berikut sudah dibelanjakan PO aktif sehingga tidak bisa "
+            f"dihapus dari ROP: {detil}. Batalkan/hapus PO penautnya dulu, "
+            "atau biarkan barisnya tetap ada."
+        )
+
+    # 2) Hapus baris lama yang tidak dibelanjakan (tidak ada di payload).
+    for item_id, old in list(existing.items()):
+        if item_id not in incoming_ids:
+            rop.items.remove(old)
     db.flush()
-    for idx, it in enumerate(items, start=1):
-        rop.items.append(RequestOrderPartItem(
-            no=idx,
-            # Update #037 — link opsional ke master barang (stok akurat);
-            # #085 — terisi otomatis via ID PART (bila cocok master).
-            barang_id=(it.get("barang_id") or None),
-            id_part=(it.get("id_part") or None),
-            description=(it.get("description") or None),
-            material=(it.get("material") or None),
-            qty=Decimal(str(it.get("qty") or 0)),
-            qs=(it.get("qs") or None),
-            supplier_id=it.get("supplier_id"),
-            keterangan_order=(it.get("keterangan_order") or None),
-            keterangan_stok=(it.get("keterangan_stok") or None),
-        ))
+
+    # 3) Update di tempat / tambah baris baru — urut sesuai payload.
+    final_rows: List[RequestOrderPartItem] = []
+    used_ids = set()
+    for it in items:
+        rid = it.get("id")
+        obj = None
+        if rid is not None and rid not in used_ids:
+            obj = existing.get(rid)
+            if obj is not None:
+                used_ids.add(rid)
+        if obj is None:
+            obj = RequestOrderPartItem(no=0)
+            rop.items.append(obj)
+        obj.barang_id = (it.get("barang_id") or None)
+        obj.id_part = (it.get("id_part") or None)
+        obj.description = (it.get("description") or None)
+        obj.material = (it.get("material") or None)
+        obj.qty = Decimal(str(it.get("qty") or 0))
+        obj.qs = (it.get("qs") or None)
+        obj.supplier_id = it.get("supplier_id")
+        obj.keterangan_order = (it.get("keterangan_order") or None)
+        obj.keterangan_stok = (it.get("keterangan_stok") or None)
+        final_rows.append(obj)
+    db.flush()
+
+    # 4) Renumber sesuai urutan payload (mulai 1).
+    for idx, obj in enumerate(final_rows, start=1):
+        obj.no = idx
+
+
+def _attach_dibeli_qty(db: Session, rop: RequestOrderPart) -> None:
+    """=== Update #099 — info per-baris untuk response API: qty yang sudah
+    dibelanjakan PO aktif menaut baris tersebut (atribut transient
+    `dibeli_qty`, mengikuti pola transient total_item/item_dibelanjakan
+    #085). Dipakai form FE menandai baris yang sudah dibelanjakan — baris
+    itu tidak boleh dihapus saat edit ROP PROSES. ==="""
+    items = list(getattr(rop, "items", []) or [])
+    if not items:
+        return
+    bought = _bought_qty_map(db, [it.id for it in items])
+    for it in items:
+        it.dibeli_qty = bought.get(it.id, Decimal("0"))
 
 
 def _serialize_item(item: RequestOrderPartItem) -> Dict[str, Any]:
@@ -225,6 +298,38 @@ def _build_snapshot(rop: RequestOrderPart) -> Dict[str, Any]:
 # ==========================================
 # === Update #085 — HITUNGAN DIBELANJAKAN PO & AUTO-SELESAI ===
 # ==========================================
+def _bought_qty_map(db: Session, item_ids: List[UUID]) -> Dict[UUID, Decimal]:
+    """=== Update #099 — {item_id: qty dibelanjakan PO aktif} ===
+
+    Σ qty baris PO yang menaut item ROP (rop_item_id), PO berstatus BUKAN
+    DIBATALKAN (semua PO non-BATAL dihitung termasuk DRAFT — kriteria SAMA
+    dengan _rop_coverage_map #085). Item tanpa link → 0.
+    Dipakai _rop_coverage_map (refactor #099, perilaku tak berubah),
+    _merge_items (guard hapus baris yang sudah dibelanjakan) dan
+    _attach_dibeli_qty (info per-baris untuk form FE).
+    """
+    from app.models.transaksi.pembelian.purchase_order import PurchaseOrder
+    from app.models.detail.purchase_order_detail import PurchaseOrderDetail
+    from app.models.transaksi.penjualan.sales_order import StatusPenjualan
+
+    if not item_ids:
+        return {}
+    rows = (
+        db.query(
+            PurchaseOrderDetail.rop_item_id,
+            func.sum(PurchaseOrderDetail.qty),
+        )
+        .join(PurchaseOrder, PurchaseOrderDetail.purchase_order_id == PurchaseOrder.id)
+        .filter(
+            PurchaseOrderDetail.rop_item_id.in_(item_ids),
+            PurchaseOrder.status != StatusPenjualan.DIBATALKAN,
+        )
+        .group_by(PurchaseOrderDetail.rop_item_id)
+        .all()
+    )
+    return {r.rop_item_id: Decimal(str(r[1] or 0)) for r in rows if r.rop_item_id}
+
+
 def _rop_coverage_map(db: Session, rop_ids: List[UUID]) -> Dict[UUID, Tuple[int, int]]:
     """{rop_id: (total_item, item_dibelanjakan)} — kriteria SAMA dengan
     daftar belanja modul Pembelian → Detail ROP (#037):
@@ -236,11 +341,8 @@ def _rop_coverage_map(db: Session, rop_ids: List[UUID]) -> Dict[UUID, Tuple[int,
 
     Derived (tidak ada kolom status tersimpan): PO dibatalkan / barisnya
     dihapus otomatis mengembalikan item ke "belum dibelanjakan".
+    (#099 — query Σ dibelanjakan dipindah ke _bought_qty_map, perilaku sama.)
     """
-    from app.models.transaksi.pembelian.purchase_order import PurchaseOrder
-    from app.models.detail.purchase_order_detail import PurchaseOrderDetail
-    from app.models.transaksi.penjualan.sales_order import StatusPenjualan
-
     if not rop_ids:
         return {}
     rows = (
@@ -257,16 +359,7 @@ def _rop_coverage_map(db: Session, rop_ids: List[UUID]) -> Dict[UUID, Tuple[int,
     if not rows:
         return {}
     item_ids = [r.id for r in rows]
-    bought = dict(
-        db.query(PurchaseOrderDetail.rop_item_id, func.sum(PurchaseOrderDetail.qty))
-        .join(PurchaseOrder, PurchaseOrderDetail.purchase_order_id == PurchaseOrder.id)
-        .filter(
-            PurchaseOrderDetail.rop_item_id.in_(item_ids),
-            PurchaseOrder.status != StatusPenjualan.DIBATALKAN,
-        )
-        .group_by(PurchaseOrderDetail.rop_item_id)
-        .all()
-    )
+    bought = _bought_qty_map(db, item_ids)
     result: Dict[UUID, List[int]] = {}
     for r in rows:
         agg = result.setdefault(r.request_order_part_id, [0, 0])
@@ -427,11 +520,14 @@ def get_request_order_part_by_id(db: Session, rop_id: UUID) -> Optional[RequestO
         .first()
     )
     # === Update #085 — hitungan "x/y item dibelanjakan PO" ikut di detail
-    # (dipakai form view/edit menampilkan progres belanja). ===
+    # (dipakai form view/edit menampilkan progres belanja).
+    # === Update #099 — plus info per-baris `dibeli_qty` (qty dibelanjakan
+    # PO aktif menaut baris itu — dipakai form mengunci baris dari hapus). ===
     if item:
         total_item, dibelanjakan = _rop_coverage_map(db, [item.id]).get(item.id, (0, 0))
         item.total_item = total_item
         item.item_dibelanjakan = dibelanjakan
+        _attach_dibeli_qty(db, item)
     return item
 
 
@@ -623,6 +719,9 @@ def create_request_order_part(
     db.commit()
     db.refresh(rop)
     logger.info(f"ROP dibuat: {no_rop} (project={project_name}, SO={so.no_pesanan})")
+    # === Update #099 — response konsisten menyertakan dibeli_qty per baris
+    # (ROP baru selalu 0 — barisnya belum bisa dibelanjakan PO). ===
+    _attach_dibeli_qty(db, rop)
     return rop
 
 
@@ -652,10 +751,16 @@ def update_request_order_part(
     tanpa Rev). Edit saat DRAFT tidak menaikkan rev (dokumen belum terbit).
 
     Bila sales_order_id diganti, pelanggan_id ditarik ulang dari SO baru.
-    Bila `items` dikirim, seluruh baris diganti (renumber mulai 1; baris PO
-    yang menaut item lama otomatis di-SET NULL → cakupan dihitung ulang).
     Field signature (dibuat_oleh dst.) dikirim eksplisit agar bisa di-clear
     dengan null (pola exclude_unset di endpoint meneruskan hanya yang berubah).
+
+    === Update #099 — `items` kini PATCH PER-BARIS (bukan replace-total):
+    baris payload ber-id baris item yang sudah ada → di-update DI TEMPAT
+    (link PO rop_item_id terjaga — aman untuk ROP PROSES yang sebagian
+    itemnya sudah dibelanjakan PO); baris tanpa id → DITAMBAH; baris lama
+    yang hilang → dihapus HANYA bila belum dibelanjakan PO aktif (sudah
+    dibelanjakan → ditolak dengan pesan). Nomor urut renumber sesuai
+    payload. Cakupan dihitung ulang setelahnya. ===
     """
     current = _status_value(db_obj)
     if current not in ("DRAFT", "PROSES"):
@@ -666,8 +771,10 @@ def update_request_order_part(
     if project_name is not None and not project_name.strip():
         raise ValueError("Project Name tidak boleh kosong")
 
-    # === Update #085 — capture item lama SEBELUM replace (baris PO yang
-    # menaut item lama perlu di-sync setelah item diganti). ===
+    # === Update #085 — capture item lama SEBELUM merge (baris PO yang
+    # menaut item lama perlu di-sync setelah item berubah).
+    # === Update #099 — merge PATCH: baris ber-id tetap ada (ID sama),
+    # baris yang dihapus hilang dari daftar ini. ===
     old_item_ids: List[UUID] = [it.id for it in db_obj.items]
 
     if tanggal is not None:
@@ -694,7 +801,9 @@ def update_request_order_part(
     if items is not None:
         if not items:
             raise ValueError("Minimal 1 baris part diperlukan")
-        _replace_items(db, db_obj, items)
+        # === Update #099 — PATCH per-baris (link PO rop_item_id terjaga);
+        # semula replace-total yang memutus link PO item lama. ===
+        _merge_items(db, db_obj, items)
 
     # === Update #085 — tiap simpan edit pasca-terbit (PROSES) menaikkan
     # revisi: "ROP ASI/2026/001" → "... Rev.1" → "... Rev.2" dst. ===
@@ -707,8 +816,9 @@ def update_request_order_part(
     db.commit()
     db.refresh(db_obj)
 
-    # === Update #085 — item diganti → hitung ulang cakupan PO (bisa naik
-    # ke SELESAI bila semua item baru sudah terbalut / stok cukup). ===
+    # === Update #085/#099 — item berubah (patch per-baris) → hitung ulang
+    # cakupan PO (bisa naik ke SELESAI bila semua item sudah terbalut /
+    # stok cukup; bisa turun kembali ke PROSES bila cakupan berkurang). ===
     if items is not None:
         try:
             sync_rop_status_from_po_changes(
@@ -717,6 +827,10 @@ def update_request_order_part(
         except Exception as exc:  # pragma: no cover — jangan gagalkan edit
             db.rollback()
             logger.warning(f"[#085] Gagal sinkron status ROP setelah edit: {exc}")
+
+    # === Update #099 — sertakan info per-baris dibeli_qty (qty dibelanjakan
+    # PO aktif) di response — dipakai form menandai baris yang terkunci. ===
+    _attach_dibeli_qty(db, db_obj)
     return db_obj
 
 
@@ -745,6 +859,8 @@ def buat_request_order_part(db: Session, db_obj: RequestOrderPart) -> RequestOrd
     logger.info(
         f"ROP diterbitkan (PROSES): {db_obj.no_rop} — status={_status_value(db_obj)}"
     )
+    # === Update #099 — sertakan dibeli_qty per baris di response. ===
+    _attach_dibeli_qty(db, db_obj)
     return db_obj
 
 
